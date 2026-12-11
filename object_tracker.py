@@ -268,8 +268,10 @@ class OpticalFlowTracker:
         if len(good_new) == 0:
             return None
         self._prev_frame = gray
+        # Normalize shape to (N, 2) to handle both (N,1,2) and (N,2) OpenCV outputs
+        good_new = good_new.reshape(-1, 2)
         self._prev_points = good_new.reshape(-1, 1, 2)
-        return [(float(p[0][0]), float(p[0][1])) for p in good_new]
+        return [(float(p[0]), float(p[1])) for p in good_new]
 
     def reset(self):
         self._prev_frame = None

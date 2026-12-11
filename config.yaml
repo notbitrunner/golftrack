@@ -8,7 +8,7 @@ camera:
   height: 720
   fps: 60
 object_tracking:
-  algorithm: csrt
+  algorithm: mosse
   backend: cpu
   min_contour_area: 50
   max_contour_area: 8000
