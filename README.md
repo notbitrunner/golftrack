@@ -89,3 +89,6 @@ Receives `player` and `shot result` events displayed in the UI.
 ## License
 
 MIT
+
+## Notes
+Tested on Windows 11 26H2, was not tested on Linux.
