@@ -1,13 +1,16 @@
 """Pen Swing Tracker - Computer Vision.
 
-Robustly tracks a colored pen tip via webcam using HSV color detection + shape
-analysis + temporal stability filtering. Designed for mini-golf pen swings.
+Robustly tracks a colored pen tip via webcam using HSV color detection +
+shape analysis + temporal stability filtering + position locking.
+
+Designed for mini-golf pen swings: small, controlled movements.
 """
 
 import cv2
 import numpy as np
 import logging
 import time
+import math
 from typing import Optional, Tuple
 from dataclasses import dataclass
 from collections import deque
@@ -37,7 +40,7 @@ class SwingMetrics:
 
 
 class PenTracker:
-    """Tracks a pen tip via webcam with robust HSV + shape + temporal filtering."""
+    """Tracks a pen tip via webcam with robust filtering and position locking."""
 
     def __init__(
         self,
@@ -50,11 +53,15 @@ class PenTracker:
         min_contour_area: int = 30,
         max_contour_area: int = 8000,
         use_mediapipe: bool = False,
-        smooth_frames: int = 3,
-        stability_frames: int = 2,   # require N consecutive detections
-        min_aspect_ratio: float = 0.2,  # reject near-perfect circles (noise)
-        max_aspect_ratio: float = 5.0,  # reject long thin noise lines
-        min_solidity: float = 0.3,   # reject very irregular shapes
+        smooth_frames: int = 5,
+        stability_frames: int = 3,
+        min_aspect_ratio: float = 0.2,
+        max_aspect_ratio: float = 5.0,
+        min_solidity: float = 0.3,
+        # Position locking
+        lock_window_px: float = 120.0,   # only accept detections within this radius of last pos
+        jump_reject_px: float = 60.0,    # reject single-frame jumps larger than this
+        alpha: float = 0.35,             # EMA smoothing factor (lower = smoother, more lag)
     ):
         self.camera_id = camera_id
         self.width = width
@@ -70,6 +77,9 @@ class PenTracker:
         self.min_aspect_ratio = min_aspect_ratio
         self.max_aspect_ratio = max_aspect_ratio
         self.min_solidity = min_solidity
+        self.lock_window_px = lock_window_px
+        self.jump_reject_px = jump_reject_px
+        self.alpha = max(0.05, min(0.95, alpha))
 
         self._cap = None
         self._running = False
@@ -82,9 +92,16 @@ class PenTracker:
         self.on_frame = None
         self.on_position = None
 
-        # Temporal stability: require N consecutive frames of detection
+        # Temporal stability
         self._stable_count = 0
         self._last_good_pos = None
+
+        # EMA smoothed position (for ultra-stable output)
+        self._ema_x = None
+        self._ema_y = None
+
+        # Position lock: search radius around last good detection
+        self._locked = False
 
     # ------------------------------------------------------------------ #
     # Camera lifecycle
@@ -107,6 +124,9 @@ class PenTracker:
             self._smoothed.clear()
             self._stable_count = 0
             self._last_good_pos = None
+            self._ema_x = None
+            self._ema_y = None
+            self._locked = False
             if self.use_mediapipe:
                 try:
                     import mediapipe as mp
@@ -138,6 +158,19 @@ class PenTracker:
         self._current_frame = frame
         pos = self._detect_pen(frame)
         if pos is not None:
+            # EMA smoothing
+            if self._ema_x is None:
+                self._ema_x, self._ema_y = pos.x, pos.y
+            else:
+                self._ema_x = self.alpha * pos.x + (1 - self.alpha) * self._ema_x
+                self._ema_y = self.alpha * pos.y + (1 - self.alpha) * pos.y
+            pos = PenPosition(
+                x=float(self._ema_x),
+                y=float(self._ema_y),
+                z=pos.z,
+                timestamp=pos.timestamp,
+                confidence=pos.confidence,
+            )
             self._smoothed.append(pos)
             if len(self._smoothed) >= self.smooth_frames:
                 xs = [p.x for p in self._smoothed]
@@ -170,7 +203,7 @@ class PenTracker:
         return self._detect_via_color(frame, now)
 
     def _detect_via_color(self, frame: np.ndarray, now: float) -> Optional[PenPosition]:
-        """HSV color blob detection with shape + temporal stability filtering."""
+        """HSV color blob detection with shape + temporal stability + position locking."""
         blurred = cv2.GaussianBlur(frame, (5, 5), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, self.hsv_lower, self.hsv_upper)
@@ -183,6 +216,11 @@ class PenTracker:
         best = None
         best_score = 0.0
 
+        # If we have a locked position, define a search window
+        search_center = None
+        if self._locked and self._last_good_pos is not None:
+            search_center = (self._last_good_pos.x, self._last_good_pos.y)
+
         for cnt in contours:
             area = cv2.contourArea(cnt)
             if not (self.min_contour_area <= area <= self.max_contour_area):
@@ -190,29 +228,46 @@ class PenTracker:
 
             # Shape analysis
             score, conf = self._score_contour(cnt, area)
+            if score <= 0.4:  # reject weak shapes early
+                continue
+
+            M = cv2.moments(cnt)
+            if M["m00"] == 0:
+                continue
+            cx = M["m10"] / M["m00"]
+            cy = M["m01"] / M["m00"]
+
+            # Position locking: reject detections far from last good position
+            if search_center is not None:
+                dist = math.hypot(cx - search_center[0], cy - search_center[1])
+                if dist > self.lock_window_px:
+                    continue
+
+            # Jump rejection: reject single-frame teleports
+            if self._last_good_pos is not None:
+                jump = math.hypot(cx - self._last_good_pos.x, cy - self._last_good_pos.y)
+                if jump > self.jump_reject_px:
+                    continue
+
             if score > best_score:
                 best_score = score
-                best = (cnt, area, conf)
+                best = (cnt, area, conf, cx, cy)
 
         if best is None:
-            # No valid detection this frame - decay stability
+            # No valid detection - decay stability
             self._stable_count = max(0, self._stable_count - 1)
             if self._stable_count == 0:
                 self._last_good_pos = None
+                self._locked = False
+                self._ema_x = None
+                self._ema_y = None
             return None
 
-        cnt, area, conf = best
-        M = cv2.moments(cnt)
-        if M["m00"] == 0:
-            self._stable_count = max(0, self._stable_count - 1)
-            return None
-        cx = M["m10"] / M["m00"]
-        cy = M["m01"] / M["m00"]
+        cnt, area, conf, cx, cy = best
 
         # Temporal stability: require N consecutive good detections
         self._stable_count += 1
         if self._stable_count < self.stability_frames:
-            # Not stable yet, but return last known good if available
             if self._last_good_pos is not None:
                 return PenPosition(
                     x=self._last_good_pos.x,
@@ -223,6 +278,7 @@ class PenTracker:
                 )
             return None
 
+        self._locked = True
         self._last_good_pos = PenPosition(
             x=float(cx), y=float(cy), z=float(area), timestamp=now, confidence=conf
         )
@@ -230,12 +286,10 @@ class PenTracker:
 
     def _score_contour(self, cnt, area: float):
         """Score a contour 0..1 based on shape. Returns (score, confidence)."""
-        # Perimeter for circularity / aspect ratio
         peri = cv2.arcLength(cnt, True)
         if peri == 0:
             return 0.0, 0.0
 
-        # Bounding box aspect ratio
         x, y, w, h = cv2.boundingRect(cnt)
         if w == 0 or h == 0:
             return 0.0, 0.0
@@ -244,13 +298,10 @@ class PenTracker:
         if aspect < self.min_aspect_ratio or aspect > self.max_aspect_ratio:
             aspect_score = 0.1
 
-        # Circularity: 1 = perfect circle, lower = more elongated/irregular
         circularity = 4 * np.pi * (area / (peri * peri))
-        # Pen tips are usually somewhat elongated, not perfect noise circles
-        circ_score = 1.0 - abs(circularity - 0.5)  # prefer mid-range
+        circ_score = 1.0 - abs(circularity - 0.5)
         circ_score = max(0.0, min(1.0, circ_score))
 
-        # Solidity: area / convex hull area
         hull = cv2.convexHull(cnt)
         hull_area = cv2.contourArea(hull)
         if hull_area == 0:
@@ -258,7 +309,6 @@ class PenTracker:
         solidity = area / hull_area
         solidity_score = 1.0 if solidity >= self.min_solidity else solidity / self.min_solidity
 
-        # Size score: prefer mid-sized contours (not tiny noise, not huge background blobs)
         size_score = 1.0
         if area < self.min_contour_area * 2:
             size_score = 0.3
@@ -290,6 +340,7 @@ class PenTracker:
         self._stable_count = max(0, self._stable_count - 1)
         if self._stable_count == 0:
             self._last_good_pos = None
+            self._locked = False
         return None
 
     # ------------------------------------------------------------------ #
@@ -305,6 +356,9 @@ class PenTracker:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         cv2.putText(blended, "Stable: %d/%d" % (self._stable_count, self.stability_frames),
                     (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        lock_txt = "LOCKED" if self._locked else "SEARCHING"
+        cv2.putText(blended, lock_txt, (10, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if self._locked else (0, 165, 255), 2)
         return blended
 
     @property
@@ -338,8 +392,10 @@ class PenTracker:
                 continue
             thickness = max(1, int(3 * (i / len(pts))))
             cv2.line(frame, (int(p1.x), int(p1.y)), (int(p2.x), int(p2.y)), color, thickness)
-        # Stability indicator
         col = (0, 255, 0) if self._stable_count >= self.stability_frames else (0, 255, 255)
         cv2.putText(frame, "STABLE: %d/%d" % (self._stable_count, self.stability_frames),
                     (10, frame.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2)
+        lock_txt = "LOCKED" if self._locked else "SEARCHING"
+        cv2.putText(frame, lock_txt, (10, frame.shape[0] - 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if self._locked else (0, 165, 255), 2)
         return frame

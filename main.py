@@ -338,6 +338,22 @@ class SwingTrackerApp(QMainWindow):
         self.spn_smooth.valueChanged.connect(lambda v: self._set_tracker("smooth_frames", v))
         dgl.addWidget(self.spn_smooth, 1, 3)
 
+        dgl.addWidget(QLabel("Lock window (px):"), 2, 0)
+        self.spn_lock = QDoubleSpinBox()
+        self.spn_lock.setRange(20, 500)
+        self.spn_lock.setValue(self.tracker.lock_window_px)
+        self.spn_lock.setDecimals(0)
+        self.spn_lock.valueChanged.connect(lambda v: self._set_tracker("lock_window_px", v))
+        dgl.addWidget(self.spn_lock, 2, 1)
+
+        dgl.addWidget(QLabel("Jump reject (px):"), 2, 2)
+        self.spn_jump = QDoubleSpinBox()
+        self.spn_jump.setRange(10, 300)
+        self.spn_jump.setValue(self.tracker.jump_reject_px)
+        self.spn_jump.setDecimals(0)
+        self.spn_jump.valueChanged.connect(lambda v: self._set_tracker("jump_reject_px", v))
+        dgl.addWidget(self.spn_jump, 2, 3)
+
         left.addWidget(det_grp)
 
         # Controls
