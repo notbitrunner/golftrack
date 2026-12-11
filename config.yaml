@@ -8,7 +8,7 @@ camera:
   height: 720
   fps: 60
 object_tracking:
-  algorithm: mosse
+  algorithm: csrt
   backend: npu
   min_contour_area: 50
   max_contour_area: 8000
@@ -20,13 +20,14 @@ object_tracking:
   kalman_measurement_noise: 8.0
   median_window: 5
   hsv_lower:
-  - 138
+  - 40
   - 100
-  - 149
+  - 100
   hsv_upper:
-  - 179
+  - 80
   - 255
   - 255
+  hsv_samples: []
   openvino_model_xml: null
   openvino_device: NPU
   openvino_confidence: 0.5

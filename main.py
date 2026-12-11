@@ -340,6 +340,11 @@ class SwingTrackerApp(QMainWindow):
             two_point_tracking=track_cfg.get("two_point_tracking", False),
             grip_offset_px=track_cfg.get("grip_offset_px", 40),
         )
+        # Restore saved HSV samples
+        saved_samples = track_cfg.get("hsv_samples", [])
+        if saved_samples:
+            self.tracker._hsv_samples = [tuple(s) for s in saved_samples]
+            self.tracker._update_hsv_from_samples()
         self.tracker.on_frame = self._on_tracker_frame
         self.tracker.on_position = self._on_tracker_position
         self.tracker.on_roi_selected = self._on_roi_selected
@@ -464,11 +469,17 @@ class SwingTrackerApp(QMainWindow):
         self.lbl_hsv_range = QLabel("Range: not calibrated")
         self.lbl_conf = QLabel("Confidence: --")
         self.lbl_conf.setStyleSheet("color: #0f0; font-weight: bold;")
+        self.lbl_samples = QLabel("Samples: 0")
+        self.lbl_samples.setStyleSheet("color: #0ff; font-weight: bold;")
         cgl.addWidget(self.lbl_hsv_h, 0, 0)
         cgl.addWidget(self.lbl_hsv_s, 0, 1)
         cgl.addWidget(self.lbl_hsv_v, 0, 2)
         cgl.addWidget(self.lbl_hsv_range, 1, 0, 1, 3)
         cgl.addWidget(self.lbl_conf, 2, 0, 1, 3)
+        cgl.addWidget(self.lbl_samples, 2, 2, 1, 1)
+        self.btn_clear_samples = QPushButton("Clear Samples")
+        self.btn_clear_samples.clicked.connect(self._clear_hsv_samples)
+        cgl.addWidget(self.btn_clear_samples, 3, 0, 1, 3)
         left.addWidget(cal_grp)
 
         # View options
@@ -920,28 +931,24 @@ class SwingTrackerApp(QMainWindow):
         neighborhood = self._current_frame[y0:y1, x0:x1].reshape(-1, 3).astype(np.float32)
         mean_bgr = neighborhood.mean(axis=0)
 
-        bgr_pixel = np.uint8([[mean_bgr]])
-        hsv_pixel = cv2.cvtColor(bgr_pixel, cv2.COLOR_BGR2HSV)[0][0]
-        h, s, v = int(hsv_pixel[0]), int(hsv_pixel[1]), int(hsv_pixel[2])
+        h, s, v = self.tracker.add_hsv_sample(self._current_frame, fx, fy)
 
-        hsv_lower = (max(0, h - 35), max(0, s - 80), max(0, v - 80))
-        hsv_upper = (min(179, h + 35), min(255, s + 80), min(255, v + 80))
-
-        self.tracker.hsv_lower = np.array(hsv_lower, dtype=np.uint8)
-        self.tracker.hsv_upper = np.array(hsv_upper, dtype=np.uint8)
-
-        self.config.setdefault("object_tracking", {})["hsv_lower"] = list(hsv_lower)
-        self.config["object_tracking"]["hsv_upper"] = list(hsv_upper)
+        # Save samples and ranges to config
+        self.config.setdefault("object_tracking", {})["hsv_samples"] = self.tracker._hsv_samples
+        self.config["object_tracking"]["hsv_lower"] = list(self.tracker.hsv_lower)
+        self.config["object_tracking"]["hsv_upper"] = list(self.tracker.hsv_upper)
         self._save_config()
 
+        # Update UI
         self.lbl_hsv_h.setText("H: %d" % h)
         self.lbl_hsv_s.setText("S: %d" % s)
         self.lbl_hsv_v.setText("V: %d" % v)
         self.lbl_hsv_range.setText(
             "Lower: (%d, %d, %d)  Upper: (%d, %d, %d)"
-            % (hsv_lower[0], hsv_lower[1], hsv_lower[2],
-               hsv_upper[0], hsv_upper[1], hsv_upper[2])
+            % (self.tracker.hsv_lower[0], self.tracker.hsv_lower[1], self.tracker.hsv_lower[2],
+               self.tracker.hsv_upper[0], self.tracker.hsv_upper[1], self.tracker.hsv_upper[2])
         )
+        self.lbl_samples.setText("Samples: %d" % len(self.tracker._hsv_samples))
 
         pw = self.video.width()
         ph = self.video.height()
@@ -959,12 +966,12 @@ class SwingTrackerApp(QMainWindow):
         self.video.set_calibrated_color(swatch)
 
         self.status.showMessage(
-            "Calibrated at frame(%d,%d): HSV=(%d,%d,%d) - saved to config.yaml"
-            % (fx, fy, h, s, v)
+            "Calibrated sample %d at frame(%d,%d): HSV=(%d,%d,%d)"
+            % (len(self.tracker._hsv_samples), fx, fy, h, s, v)
         )
-        logger.info("Auto-calibrated HSV lower=%s upper=%s from click at frame(%d,%d)",
-                    hsv_lower, hsv_upper, fx, fy)
-        self.bridge.calibrated.emit(hsv_lower, hsv_upper)
+        logger.info("HSV sample %d: (%d,%d,%d) at frame(%d,%d)",
+                    len(self.tracker._hsv_samples), h, s, v, fx, fy)
+        self.bridge.calibrated.emit(tuple(self.tracker.hsv_lower), tuple(self.tracker.hsv_upper))
 
     def _on_calibrated_ui(self, lower, upper):
         pass
@@ -974,11 +981,31 @@ class SwingTrackerApp(QMainWindow):
             self, "Calibrate HSV Fallback",
             "1. Start the camera\n"
             "2. Hold your colored pen tip in the camera view\n"
-            "3. Click directly on the pen tip in the video feed\n"
+            "3. Click on the pen tip 3-5 times to build a color profile\n"
+            "Each click adds an HSV sample for tighter color matching\n"
             "This sets the HSV fallback color used to re-acquire the pen\n"
             "if the object tracker loses it.\n"
-            "Tip: Use a bright green or orange pen cap for best results."
+            "Tip: Use a bright green or orange pen cap for best results.\n"
+            "Click 'Clear Samples' to start over."
         )
+
+    def _clear_hsv_samples(self):
+        self.tracker._hsv_samples = []
+        self.tracker.hsv_lower = np.array([40, 100, 100], dtype=np.uint8)
+        self.tracker.hsv_upper = np.array([80, 255, 255], dtype=np.uint8)
+        self.tracker._update_hsv_from_samples()
+        self.config.setdefault("object_tracking", {})["hsv_samples"] = []
+        self.config["object_tracking"]["hsv_lower"] = [40, 100, 100]
+        self.config["object_tracking"]["hsv_upper"] = [80, 255, 255]
+        self._save_config()
+        self.lbl_hsv_h.setText("H: --")
+        self.lbl_hsv_s.setText("S: --")
+        self.lbl_hsv_v.setText("V: --")
+        self.lbl_hsv_range.setText("Range: default")
+        self.lbl_samples.setText("Samples: 0")
+        self.video.set_calibrated_color(None)
+        self.video.set_crosshair(None)
+        self.status.showMessage("HSV samples cleared")
 
     # ------------------------------------------------------------------ #
     # ROI selection (object tracking)

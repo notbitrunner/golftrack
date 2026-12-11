@@ -390,9 +390,14 @@ class ObjectTracker:
         # Tracker init state
         self._init_failed = False
 
-        # HSV fallback
+        # HSV fallback - multi-point calibration
+        self._hsv_samples = []  # list of (h, s, v) tuples from user clicks
         self._ema_x = None
         self._ema_y = None
+
+        # Size consistency tracking
+        self._size_history = deque(maxlen=10)
+        self._expected_size = None
 
         # Callbacks
         self.on_frame = None
@@ -771,6 +776,52 @@ class ObjectTracker:
         )
         return self._last_good_pos
 
+    def add_hsv_sample(self, frame: np.ndarray, x: int, y: int):
+        """Sample HSV color at a point (user click on pen). Multi-point calibration."""
+        half = 3
+        h, w = frame.shape[:2]
+        x0 = max(0, x - half)
+        y0 = max(0, y - half)
+        x1 = min(w, x + half + 1)
+        y1 = min(h, y + half + 1)
+        neighborhood = frame[y0:y1, x0:x1].reshape(-1, 3).astype(np.float32)
+        mean_bgr = neighborhood.mean(axis=0)
+        bgr_pixel = np.uint8([[mean_bgr]])
+        hsv_pixel = cv2.cvtColor(bgr_pixel, cv2.COLOR_BGR2HSV)[0][0]
+        h, s, v = int(hsv_pixel[0]), int(hsv_pixel[1]), int(hsv_pixel[2])
+        self._hsv_samples.append((h, s, v))
+        # Keep only last 10 samples
+        if len(self._hsv_samples) > 10:
+            self._hsv_samples = self._hsv_samples[-10:]
+        # Recompute HSV ranges from samples with tight tolerances
+        self._update_hsv_from_samples()
+        return h, s, v
+
+    def _update_hsv_from_samples(self):
+        """Compute HSV ranges from sampled points with tight tolerances."""
+        if not self._hsv_samples:
+            return
+        hs = [s[0] for s in self._hsv_samples]
+        ss = [s[1] for s in self._hsv_samples]
+        vs = [s[2] for s in self._hsv_samples]
+        h_mean, s_mean, v_mean = sum(hs) / len(hs), sum(ss) / len(ss), sum(vs) / len(vs)
+        h_std = (sum((h - h_mean) ** 2 for h in hs) / len(hs)) ** 0.5
+        s_std = (sum((s - s_mean) ** 2 for s in ss) / len(ss)) ** 0.5
+        v_std = (sum((v - v_mean) ** 2 for v in vs) / len(vs)) ** 0.5
+        # Use 2x std dev for tolerance, with minimums to avoid zero-width ranges
+        h_tol = max(8, int(h_std * 2) + 2)
+        s_tol = max(20, int(s_std * 2) + 5)
+        v_tol = max(20, int(v_std * 2) + 5)
+        # Hue wraps at 179/0, handle simply by clamping
+        self.hsv_lower = np.array(
+            [max(0, int(h_mean - h_tol)), max(0, int(s_mean - s_tol)), max(0, int(v_mean - v_tol))],
+            dtype=np.uint8,
+        )
+        self.hsv_upper = np.array(
+            [min(179, int(h_mean + h_tol)), min(255, int(s_mean + s_tol)), min(255, int(v_mean + v_tol))],
+            dtype=np.uint8,
+        )
+
     def _detect_via_color(self, frame: np.ndarray, now: float) -> Optional[PenPosition]:
         blurred = cv2.GaussianBlur(frame, (5, 5), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
@@ -791,8 +842,13 @@ class ObjectTracker:
             area = cv2.contourArea(cnt)
             if not (self.min_contour_area <= area <= self.max_contour_area):
                 continue
+            # Size consistency: reject blobs that are too different from expected size
+            if self._expected_size is not None:
+                size_ratio = area / self._expected_size
+                if size_ratio < 0.3 or size_ratio > 3.0:
+                    continue
             score, conf = self._score_contour(cnt, area)
-            if score <= 0.4:
+            if score <= 0.5:  # Raised threshold for stricter filtering
                 continue
             M = cv2.moments(cnt)
             if M["m00"] == 0:
@@ -814,6 +870,10 @@ class ObjectTracker:
         if best is None:
             return None
         area, conf, cx, cy = best
+        # Update expected size from successful detection
+        self._size_history.append(area)
+        if len(self._size_history) >= 5:
+            self._expected_size = sum(self._size_history) / len(self._size_history)
         return PenPosition(x=float(cx), y=float(cy), z=float(area), timestamp=now, confidence=conf)
 
     def _score_contour(self, cnt, area: float):
