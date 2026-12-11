@@ -17,13 +17,14 @@ import numpy as np
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QCheckBox, QGroupBox, QGridLayout,
-    QStatusBar, QMessageBox, QDoubleSpinBox, QScrollArea, QFrame, QSpinBox
+    QStatusBar, QMessageBox, QDoubleSpinBox, QScrollArea, QFrame, QSpinBox,
+    QLineEdit
 )
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QImage, QPixmap, QColor, QPainter, QPen, QBrush
 
 from ogs_client import OpenGolfSimClient
-from object_tracker import ObjectTracker, cuda_available
+from object_tracker import ObjectTracker, cuda_available, openvino_available
 from swing_detector import SwingDetector
 from physics_mapper import PhysicsMapper
 
@@ -225,6 +226,9 @@ class SwingTrackerApp(QMainWindow):
             median_window=track_cfg.get("median_window", 5),
             hsv_lower=tuple(track_cfg.get("hsv_lower", [40, 100, 100])),
             hsv_upper=tuple(track_cfg.get("hsv_upper", [80, 255, 255])),
+            openvino_model_xml=track_cfg.get("openvino_model_xml"),
+            openvino_device=track_cfg.get("openvino_device", "NPU"),
+            openvino_confidence=track_cfg.get("openvino_confidence", 0.5),
         )
         self.tracker.on_frame = self._on_tracker_frame
         self.tracker.on_position = self._on_tracker_position
@@ -381,10 +385,20 @@ class SwingTrackerApp(QMainWindow):
         backends = ["CPU"]
         if cuda_available():
             backends.append("GPU (CUDA)")
-        backends.append("NPU (info only)")
+        if openvino_available():
+            backends.append("NPU (OpenVINO)")
+        else:
+            backends.append("NPU (OpenVINO - not installed)")
         self.cbo_backend.addItems(backends)
         self.cbo_backend.currentTextChanged.connect(self._change_backend)
         dgl.addWidget(self.cbo_backend, 1, 1, 1, 3)
+
+        dgl.addWidget(QLabel("OpenVINO model XML:"), 2, 0)
+        self.txt_ov_model = QLineEdit()
+        self.txt_ov_model.setPlaceholderText("path/to/model.xml")
+        self.txt_ov_model.setText(self.tracker._ov_model_xml or "")
+        self.txt_ov_model.textChanged.connect(self._change_ov_model)
+        dgl.addWidget(self.txt_ov_model, 2, 1, 1, 3)
 
         dgl.addWidget(QLabel("Min area:"), 2, 0)
         self.spn_min_area = QSpinBox()
@@ -890,6 +904,24 @@ class SwingTrackerApp(QMainWindow):
         self._save_config()
         self.lbl_backend.setText("Backend: %s" % self.tracker.backend_info)
         self.status.showMessage("Backend: %s" % self.tracker.backend_info)
+        if backend == "npu" and not openvino_available():
+            QMessageBox.warning(
+                self, "OpenVINO Not Installed",
+                "NPU backend requires OpenVINO. Install with:\n"
+                "  pip install openvino\n\n"
+                "You also need an OpenVINO IR model (.xml + .bin) for object detection.\n"
+                "Falling back to CPU tracking."
+            )
+
+    def _change_ov_model(self, text):
+        self.tracker._ov_model_xml = text if text else None
+        self.config.setdefault("object_tracking", {})["openvino_model_xml"] = text if text else None
+        self._save_config()
+        # Re-initialize OpenVINO if NPU backend is active
+        if self.tracker.backend == "npu" and self.tracker._running:
+            self.tracker._ov_detector = None
+            self.tracker._init_openvino()
+            self.status.showMessage("OpenVINO model reloaded: %s" % self.tracker.backend_info)
 
     def _change_method(self, text):
         # Object tracker is always active; this mainly toggles HSV fallback vs MediaPipe

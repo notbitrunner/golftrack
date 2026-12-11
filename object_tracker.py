@@ -1,13 +1,12 @@
 """Object-Based Pen Tracking.
 
-Uses OpenCV object tracking algorithms (CSRT, KCF, MOSSE) instead of raw HSV
-blob detection. Once you select the pen with a click-and-drag ROI, the tracker
-follows it across frames with much higher accuracy and stability.
+Uses OpenCV object tracking algorithms (CSRT, KCF, MOSSE) OR OpenVINO-based
+object detection on Intel NPU/CPU/GPU for tracking a pen tip.
 
 Backends:
-- CPU: OpenCV legacy trackers (always available)
-- GPU: OpenCV CUDA trackers (only if opencv was built with CUDA)
-- NPU: Vendor-specific (OpenVINO/TensorRT/etc.) - info stub, falls back to CPU
+- CPU: OpenCV legacy trackers (CSRT/KCF/MOSSE) — always available
+- GPU: OpenCV CUDA trackers — only if OpenCV built with CUDA
+- NPU: OpenVINO object detection on Intel NPU — requires openvino package + model
 """
 
 import cv2
@@ -15,6 +14,7 @@ import numpy as np
 import logging
 import time
 import math
+import os
 from typing import Optional, Tuple, List
 from dataclasses import dataclass, field
 from collections import deque
@@ -144,8 +144,121 @@ def cuda_available() -> bool:
         return False
 
 
+def openvino_available() -> bool:
+    """Check if OpenVINO is installed."""
+    try:
+        import openvino  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class OpenVINODetector:
+    """OpenVINO object detector running on Intel NPU/CPU/GPU.
+
+    Detects objects in frames using an OpenVINO IR model (.xml + .bin).
+    Detection results are used as measurements for the Kalman tracker.
+    """
+
+    def __init__(self, model_xml: str, device: str = "NPU", confidence_threshold: float = 0.5):
+        self.model_xml = model_xml
+        self.model_bin = model_xml.replace(".xml", ".bin")
+        self.device = device  # "NPU", "CPU", "GPU", "AUTO"
+        self.confidence_threshold = confidence_threshold
+        self._core = None
+        self._compiled_model = None
+        self._input_layer = None
+        self._output_layer = None
+        self._input_shape = None
+        self._available = False
+
+    def load(self) -> bool:
+        """Load and compile the OpenVINO model for the target device."""
+        try:
+            from openvino.runtime import Core
+        except ImportError:
+            logger.warning("OpenVINO not installed. Install with: pip install openvino")
+            return False
+
+        if not os.path.exists(self.model_xml):
+            logger.warning("OpenVINO model not found: %s", self.model_xml)
+            return False
+        if not os.path.exists(self.model_bin):
+            logger.warning("OpenVINO weights not found: %s", self.model_bin)
+            return False
+
+        try:
+            self._core = Core()
+            # Check if requested device is available
+            available_devices = self._core.available_devices
+            logger.info("OpenVINO available devices: %s", available_devices)
+            if self.device not in available_devices and self.device != "AUTO":
+                logger.warning("Device %s not available, falling back to CPU", self.device)
+                self.device = "CPU"
+
+            model = self._core.read_model(model=self.model_xml, weights=self.model_bin)
+            self._compiled_model = self._core.compile_model(model=model, device_name=self.device)
+
+            inputs = self._compiled_model.inputs
+            outputs = self._compiled_model.outputs
+            self._input_layer = inputs[0]
+            self._output_layer = outputs[0]
+            self._input_shape = tuple(self._input_layer.shape)
+            self._available = True
+            logger.info("OpenVINO detector loaded on %s: %s", self.device, self.model_xml)
+            return True
+        except Exception as e:
+            logger.error("OpenVINO load error: %s", e)
+            return False
+
+    def detect(self, frame: np.ndarray) -> List[Tuple[float, float, float, float, float]]:
+        """Run inference on frame. Returns list of (x1, y1, x2, y2, confidence)."""
+        if not self._available or self._compiled_model is None:
+            return []
+
+        try:
+            n, c, h, w = self._input_shape
+            # Preprocess: resize, normalize, HWC->CHW, add batch
+            resized = cv2.resize(frame, (w, h))
+            input_data = resized.transpose((2, 0, 1)).astype(np.float32)
+            input_data = np.expand_dims(input_data, axis=0)
+            input_data = input_data / 255.0
+
+            results = self._compiled_model([input_data])[self._output_layer]
+            detections = []
+
+            # Parse output - format depends on model (YOLO/SSD/etc.)
+            # This is a generic parser; adjust based on your model's output layout
+            results = np.squeeze(results)
+            if results.ndim == 1:
+                results = results.reshape(1, -1)
+
+            for det in results:
+                # Common formats: [x1, y1, x2, y2, conf] or [conf, x1, y1, x2, y2]
+                if len(det) >= 5:
+                    # Try to detect format
+                    if det[0] < 1.0 and det[1] < 1.0 and det[2] > 1.0 and det[3] > 1.0:
+                        # normalized coords [x1, y1, x2, y2, conf]
+                        x1, y1, x2, y2, conf = det[0], det[1], det[2], det[3], det[4]
+                    else:
+                        # [conf, x1, y1, x2, y2]
+                        conf, x1, y1, x2, y2 = det[0], det[1], det[2], det[3], det[4]
+
+                    if conf >= self.confidence_threshold:
+                        detections.append((float(x1), float(y1), float(x2), float(y2), float(conf)))
+
+            return detections
+        except Exception as e:
+            logger.error("OpenVINO detect error: %s", e)
+            return []
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+
 class ObjectTracker:
-    """Object-based pen tracker with CPU/GPU backend selection."""
+    """Object-based pen tracker with CPU/GPU/NPU backend selection."""
 
     def __init__(
         self,
@@ -166,13 +279,17 @@ class ObjectTracker:
         median_window=5,
         hsv_lower=(40, 100, 100),
         hsv_upper=(80, 255, 255),
+        # OpenVINO NPU settings
+        openvino_model_xml: Optional[str] = None,
+        openvino_device: str = "NPU",
+        openvino_confidence: float = 0.5,
     ):
         self.camera_id = camera_id
         self.width = width
         self.height = height
         self.fps = fps
         self.algorithm = algorithm
-        self.backend = backend
+        self.backend = backend  # "cpu", "gpu", "npu"
         self.min_contour_area = min_contour_area
         self.max_contour_area = max_contour_area
         self.smooth_frames = max(1, smooth_frames)
@@ -184,7 +301,7 @@ class ObjectTracker:
         self.median_window = median_window
         self.hsv_lower = np.array(hsv_lower, dtype=np.uint8)
         self.hsv_upper = np.array(hsv_upper, dtype=np.uint8)
-        self.use_mediapipe = False  # Object tracker doesn't use MediaPipe by default
+        self.use_mediapipe = False
 
         self._cap = None
         self._running = False
@@ -193,13 +310,19 @@ class ObjectTracker:
         self._latest_position = None
         self._latest_mask = None
 
-        # Object tracker state
+        # Object tracker state (CPU/GPU backends)
         self._tracker = None
         self._tracker_roi = None        # (x, y, w, h) in frame coords
         self._tracker_active = False
         self._tracker_fail_count = 0
         self._max_tracker_fails = 10
-        self._roi_initialized = False   # Prevent re-init every frame
+        self._roi_initialized = False
+
+        # NPU/OpenVINO state
+        self._ov_detector = None
+        self._ov_model_xml = openvino_model_xml
+        self._ov_device = openvino_device
+        self._ov_confidence = openvino_confidence
 
         # ROI selection state
         self._selecting_roi = False
@@ -267,12 +390,36 @@ class ObjectTracker:
             self._locked = False
             self._ema_x = None
             self._ema_y = None
+
+            # Initialize OpenVINO NPU detector if requested
+            if self.backend == "npu":
+                self._init_openvino()
+
             logger.info("Camera started on device %s (backend=%s, algo=%s)",
                         self.camera_id, self.backend, self.algorithm)
             return True
         except Exception as e:
             logger.error("Camera start error: %s", e)
             return False
+
+    def _init_openvino(self):
+        """Initialize OpenVINO detector for NPU inference."""
+        if self._ov_detector is not None:
+            return
+        if not openvino_available():
+            logger.warning("OpenVINO not installed. NPU backend requires: pip install openvino")
+            return
+        if not self._ov_model_xml or not os.path.exists(self._ov_model_xml):
+            logger.warning("OpenVINO model XML not provided or not found: %s", self._ov_model_xml)
+            return
+        self._ov_detector = OpenVINODetector(
+            model_xml=self._ov_model_xml,
+            device=self._ov_device,
+            confidence_threshold=self._ov_confidence,
+        )
+        if not self._ov_detector.load():
+            self._ov_detector = None
+            logger.warning("OpenVINO detector failed to load, falling back to CPU tracking")
 
     def stop(self):
         self._running = False
@@ -308,14 +455,13 @@ class ObjectTracker:
         if not self._roi_initialized or self._tracker_roi is None:
             return
         if self._tracker_active:
-            return  # Already tracking, don't re-init
+            return
         if self._current_frame is None:
             logger.warning("Cannot init tracker: no frame available")
             return
         try:
             self._tracker = create_tracker(self.algorithm)
             x, y, w, h = self._tracker_roi
-            # Validate ROI bounds
             fh, fw = self._current_frame.shape[:2]
             x = max(0, min(x, fw - 1))
             y = max(0, min(y, fh - 1))
@@ -346,7 +492,7 @@ class ObjectTracker:
             else:
                 logger.warning("Tracker init failed - ROI may be invalid or frame empty")
                 self._tracker_active = False
-                self._roi_initialized = False  # Allow retry
+                self._roi_initialized = False
         except Exception as e:
             logger.error("Tracker init error: %s", e)
             self._tracker_active = False
@@ -378,7 +524,59 @@ class ObjectTracker:
         if now is None:
             now = time.time()
 
-        # Primary: Object tracker
+        # ---- NPU / OpenVINO backend: object detection per frame ----
+        if self.backend == "npu" and self._ov_detector is not None and self._ov_detector.available:
+            detections = self._ov_detector.detect(frame)
+            if detections:
+                # Pick the detection closest to last good position (or largest if none)
+                best = None
+                best_score = -1
+                for (x1, y1, x2, y2, conf) in detections:
+                    cx = (x1 + x2) / 2
+                    cy = (y1 + y2) / 2
+                    area = (x2 - x1) * (y2 - y1)
+                    # Prefer detection near last good position
+                    if self._last_good_pos is not None:
+                        dist = math.hypot(cx - self._last_good_pos.x, cy - self._last_good_pos.y)
+                        score = conf * (1.0 / (1.0 + dist / 100.0))
+                    else:
+                        score = conf * min(1.0, area / 1000.0)
+                    if score > best_score:
+                        best_score = score
+                        best = (cx, cy, area, conf)
+
+                if best is not None:
+                    cx, cy, area, conf = best
+                    kal_x, kal_y = self._kalman.update(cx, cy)
+                    med_x, med_y = self._median.update(kal_x, kal_y)
+
+                    self._stable_count += 1
+                    if self._stable_count < self.stability_frames:
+                        if self._last_good_pos is not None:
+                            return PenPosition(
+                                x=self._last_good_pos.x,
+                                y=self._last_good_pos.y,
+                                z=self._last_good_pos.z,
+                                timestamp=now,
+                                confidence=0.5,
+                            )
+                        return None
+
+                    self._locked = True
+                    self._last_good_pos = PenPosition(
+                        x=float(med_x), y=float(med_y), z=float(area),
+                        timestamp=now, confidence=conf
+                    )
+                    return self._last_good_pos
+
+            # No detection - decay stability
+            self._stable_count = max(0, self._stable_count - 1)
+            if self._stable_count <= 0:
+                self._last_good_pos = None
+                self._locked = False
+            return None
+
+        # ---- CPU/GPU backends: OpenCV object tracker ----
         if self._tracker_active and self._tracker is not None:
             ok, bbox = self._tracker.update(frame)
             if ok:
@@ -386,11 +584,10 @@ class ObjectTracker:
                 cx = x + w / 2
                 cy = y + h / 2
 
-                # Sanity check against last good position
                 if self._last_good_pos is not None:
                     jump = math.hypot(cx - self._last_good_pos.x, cy - self._last_good_pos.y)
                     if jump > self.jump_reject_px * 2:
-                        ok = False  # reject implausible jump
+                        ok = False
 
             if ok:
                 self._tracker_fail_count = 0
@@ -424,13 +621,12 @@ class ObjectTracker:
                                    self._tracker_fail_count)
                     self._tracker_active = False
                     self._tracker = None
-                    self._roi_initialized = False  # Allow re-init from HSV
+                    self._roi_initialized = False
 
         # Fallback: HSV color detection (re-acquire if tracker lost target)
-        if not self._tracker_active:
+        if not self._tracker_active and self.backend != "npu":
             pos = self._detect_via_color(frame, now)
             if pos is not None:
-                # Re-initialize tracker at detected location
                 sz = 40
                 x = int(pos.x - sz / 2)
                 y = int(pos.y - sz / 2)
@@ -438,7 +634,6 @@ class ObjectTracker:
                 self._roi_initialized = True
                 self._init_tracker()
                 return pos
-            # No detection at all
             self._stable_count = max(0, self._stable_count - 1)
             if self._stable_count <= 0:
                 self._last_good_pos = None
@@ -579,6 +774,11 @@ class ObjectTracker:
             cv2.putText(frame, "OBJECT TRACKER: %s" % self.algorithm.upper(),
                         (x, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
+        if self.backend == "npu" and self._ov_detector is not None:
+            cv2.putText(frame, "NPU: OpenVINO %s" % self._ov_device,
+                        (frame.shape[1] - 250, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
         if pos is not None:
             cx, cy = int(pos.x), int(pos.y)
             cv2.circle(frame, (cx, cy), 10, color, -1)
@@ -641,10 +841,12 @@ class ObjectTracker:
 
     @property
     def backend_info(self) -> str:
-        if self.backend == "gpu":
+        if self.backend == "npu":
+            if openvino_available() and self._ov_detector is not None and self._ov_detector.available:
+                return "NPU: OpenVINO %s active" % self._ov_device
+            return "NPU: OpenVINO not available - falling back to CPU"
+        elif self.backend == "gpu":
             if cuda_available():
-                return "GPU (CUDA) available"
-            return "GPU requested but CUDA not available - using CPU"
-        elif self.backend == "npu":
-            return "NPU - vendor SDK required (OpenVINO/TensorRT), using CPU fallback"
+                return "GPU: CUDA available"
+            return "GPU: CUDA not available - using CPU"
         return "CPU"

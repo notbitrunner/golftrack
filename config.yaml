@@ -27,6 +27,9 @@ object_tracking:
   - 179
   - 247
   - 242
+  openvino_model_xml: null
+  openvino_device: "NPU"
+  openvino_confidence: 0.5
 swing_detection:
   min_swing_frames: 6
   start_speed_threshold: 8.0

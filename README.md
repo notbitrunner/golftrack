@@ -58,9 +58,45 @@ Click on the pen tip in the video feed to calibrate the HSV fallback color. The 
 
 | Backend | Description |
 |---------|-------------|
-| **CPU** | OpenCV legacy trackers — always available, works on any machine |
-| **GPU (CUDA)** | OpenCV CUDA trackers — only if OpenCV was built with CUDA support |
-| **NPU (info only)** | Vendor-specific SDK required (OpenVINO for Intel, TensorRT for NVIDIA). Falls back to CPU |
+| **CPU** | OpenCV legacy trackers (CSRT/KCF/MOSSE) — always available |
+| **GPU (CUDA)** | OpenCV CUDA trackers — only if OpenCV built with CUDA |
+| **NPU (OpenVINO)** | Intel NPU inference via OpenVINO — requires `pip install openvino` + an IR model (.xml + .bin) |
+
+## Intel NPU (OpenVINO) Setup
+
+The NPU backend uses OpenVINO to run object detection on Intel NPU hardware. Detection results feed into the Kalman filter for smooth tracking.
+
+### Prerequisites
+
+```bash
+pip install openvino
+```
+
+You also need an **OpenVINO IR model** (`.xml` + `.bin`) trained to detect pens or small objects. If you don't have one, you can convert any ONNX/PyTorch/TensorFlow detection model with the OpenVINO Model Converter:
+
+```bash
+mo --model model.onnx --output_dir models/
+```
+
+### Configuration
+
+In `config.yaml` or the UI:
+
+```yaml
+object_tracking:
+  backend: "npu"
+  openvino_model_xml: "models/pen_detection.xml"
+  openvino_device: "NPU"     # NPU / CPU / GPU / AUTO
+  openvino_confidence: 0.5
+```
+
+### In the UI
+
+1. Select **NPU (OpenVINO)** from the Backend dropdown
+2. Enter the path to your `.xml` model file in **OpenVINO model XML**
+3. The tracker will run detection on the NPU each frame and smooth results with Kalman + median filtering
+4. If OpenVINO isn't installed or the model isn't found, it falls back to CPU tracking automatically
+
 
 ### Algorithm selection
 
