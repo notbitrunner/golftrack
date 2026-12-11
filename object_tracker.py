@@ -113,7 +113,6 @@ class MedianFilter:
 def create_tracker(algorithm: str):
     """Create an OpenCV tracker object by algorithm name."""
     alg = algorithm.lower()
-    # Try modern API first, then legacy
     constructors = {
         "csrt": [lambda: cv2.TrackerCSRT_create(),
                  lambda: cv2.legacy.TrackerCSRT_create()],
@@ -165,7 +164,6 @@ class ObjectTracker:
         kalman_process_noise=2.0,
         kalman_measurement_noise=8.0,
         median_window=5,
-        # HSV fallback (used to re-acquire if object tracker loses target)
         hsv_lower=(40, 100, 100),
         hsv_upper=(80, 255, 255),
     ):
@@ -174,7 +172,7 @@ class ObjectTracker:
         self.height = height
         self.fps = fps
         self.algorithm = algorithm
-        self.backend = backend  # "cpu", "gpu", "npu"
+        self.backend = backend
         self.min_contour_area = min_contour_area
         self.max_contour_area = max_contour_area
         self.smooth_frames = max(1, smooth_frames)
@@ -186,6 +184,7 @@ class ObjectTracker:
         self.median_window = median_window
         self.hsv_lower = np.array(hsv_lower, dtype=np.uint8)
         self.hsv_upper = np.array(hsv_upper, dtype=np.uint8)
+        self.use_mediapipe = False  # Object tracker doesn't use MediaPipe by default
 
         self._cap = None
         self._running = False
@@ -199,12 +198,13 @@ class ObjectTracker:
         self._tracker_roi = None        # (x, y, w, h) in frame coords
         self._tracker_active = False
         self._tracker_fail_count = 0
-        self._max_tracker_fails = 10    # consecutive fails before re-detect
+        self._max_tracker_fails = 10
+        self._roi_initialized = False   # Prevent re-init every frame
 
         # ROI selection state
         self._selecting_roi = False
         self._roi_start = None
-        self._roi_rect = None           # (x, y, w, h) being drawn
+        self._roi_rect = None
 
         # Filters
         self._kalman = KalmanFilter2D(
@@ -219,7 +219,7 @@ class ObjectTracker:
         self._last_good_pos = None
         self._locked = False
 
-        # HSV fallback detector (for re-acquisition)
+        # HSV fallback detector
         self._ema_x = None
         self._ema_y = None
 
@@ -252,6 +252,7 @@ class ObjectTracker:
             self._tracker_roi = None
             self._tracker_active = False
             self._tracker_fail_count = 0
+            self._roi_initialized = False
             self._selecting_roi = False
             self._roi_start = None
             self._roi_rect = None
@@ -283,7 +284,6 @@ class ObjectTracker:
     # ROI selection
     # ------------------------------------------------------------------ #
     def start_roi_selection(self):
-        """Begin click-and-drag ROI selection mode."""
         self._selecting_roi = True
         self._roi_start = None
         self._roi_rect = None
@@ -297,18 +297,31 @@ class ObjectTracker:
     def set_roi_from_rect(self, x, y, w, h):
         """Manually set the tracking ROI and initialize the tracker."""
         self._tracker_roi = (int(x), int(y), int(w), int(h))
+        self._roi_initialized = True
         self._init_tracker()
         self._selecting_roi = False
         self._roi_rect = None
 
     def _init_tracker(self):
-        """Create and initialize the object tracker with the current ROI."""
-        if self._tracker_roi is None:
+        """Create and initialize the object tracker with the current ROI.
+        Only runs once per ROI set - guarded by _roi_initialized."""
+        if not self._roi_initialized or self._tracker_roi is None:
+            return
+        if self._tracker_active:
+            return  # Already tracking, don't re-init
+        if self._current_frame is None:
+            logger.warning("Cannot init tracker: no frame available")
             return
         try:
             self._tracker = create_tracker(self.algorithm)
-            # Convert ROI to OpenCV format (x, y, w, h)
             x, y, w, h = self._tracker_roi
+            # Validate ROI bounds
+            fh, fw = self._current_frame.shape[:2]
+            x = max(0, min(x, fw - 1))
+            y = max(0, min(y, fh - 1))
+            w = max(1, min(w, fw - x))
+            h = max(1, min(h, fh - y))
+            self._tracker_roi = (x, y, w, h)
             ok = self._tracker.init(self._current_frame, (x, y, w, h))
             if ok:
                 self._tracker_active = True
@@ -331,11 +344,13 @@ class ObjectTracker:
                 self._ema_y = cy
                 logger.info("Tracker initialized at ROI %s", self._tracker_roi)
             else:
-                logger.warning("Tracker init failed")
+                logger.warning("Tracker init failed - ROI may be invalid or frame empty")
                 self._tracker_active = False
+                self._roi_initialized = False  # Allow retry
         except Exception as e:
             logger.error("Tracker init error: %s", e)
             self._tracker_active = False
+            self._roi_initialized = False
 
     # ------------------------------------------------------------------ #
     # Frame processing
@@ -363,13 +378,6 @@ class ObjectTracker:
         if now is None:
             now = time.time()
 
-        # Draw ROI selection rectangle if active
-        if self._selecting_roi and self._roi_rect is not None:
-            x, y, w, h = self._roi_rect
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 255), 2)
-            cv2.putText(frame, "SELECTING OBJECT - drag to select pen",
-                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-
         # Primary: Object tracker
         if self._tracker_active and self._tracker is not None:
             ok, bbox = self._tracker.update(frame)
@@ -388,7 +396,6 @@ class ObjectTracker:
                 self._tracker_fail_count = 0
                 self._tracker_roi = (int(x), int(y), int(w), int(h))
 
-                # Kalman + median smoothing
                 kal_x, kal_y = self._kalman.update(cx, cy)
                 med_x, med_y = self._median.update(kal_x, kal_y)
 
@@ -412,11 +419,15 @@ class ObjectTracker:
                 return self._last_good_pos
             else:
                 self._tracker_fail_count += 1
-                logger.debug("Tracker update failed (%d/%d)",
-                             self._tracker_fail_count, self._max_tracker_fails)
+                if self._tracker_fail_count >= self._max_tracker_fails:
+                    logger.warning("Tracker lost target after %d fails, switching to HSV fallback",
+                                   self._tracker_fail_count)
+                    self._tracker_active = False
+                    self._tracker = None
+                    self._roi_initialized = False  # Allow re-init from HSV
 
         # Fallback: HSV color detection (re-acquire if tracker lost target)
-        if self._tracker_fail_count >= self._max_tracker_fails or not self._tracker_active:
+        if not self._tracker_active:
             pos = self._detect_via_color(frame, now)
             if pos is not None:
                 # Re-initialize tracker at detected location
@@ -424,6 +435,7 @@ class ObjectTracker:
                 x = int(pos.x - sz / 2)
                 y = int(pos.y - sz / 2)
                 self._tracker_roi = (max(0, x), max(0, y), sz, sz)
+                self._roi_initialized = True
                 self._init_tracker()
                 return pos
             # No detection at all
@@ -529,7 +541,6 @@ class ObjectTracker:
         x0, y0 = self._roi_start
         w = x - x0
         h = y - y0
-        # Normalize to positive w/h
         if w < 0:
             x0 += w
             w = -w
@@ -562,7 +573,6 @@ class ObjectTracker:
         return None
 
     def draw_position(self, frame: np.ndarray, pos: Optional[PenPosition], color=(0, 255, 0)):
-        # Draw active tracker ROI box
         if self._tracker_active and self._tracker_roi is not None:
             x, y, w, h = self._tracker_roi
             cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 255), 2)

@@ -1,65 +1,59 @@
-# OpenGolfSim Pen Swing Tracker Configuration
-# Tuned for mini-golf pen swings (smaller, slower movements)
-
-# OpenGolfSim Connection
 opengolfsim:
-  host: "127.0.0.1"
+  host: 127.0.0.1
   port: 3111
   auto_connect: true
-
-# Camera Settings
 camera:
   device_id: 0
   width: 1280
   height: 720
   fps: 60
-
-# Object Tracking - CSRT/KCF/MOSSE with Kalman + median filtering
-# Select the pen by clicking and dragging on it in the camera view
 object_tracking:
-  algorithm: "csrt"        # csrt (most accurate), kcf (faster), mosse (fastest)
-  backend: "cpu"           # cpu, gpu (cuda), npu (info only)
-  min_contour_area: 50     # HSV fallback: reject tiny noise blobs
-  max_contour_area: 8000   # HSV fallback: reject huge background blobs
-  smooth_frames: 5         # Temporal smoothing (averages N frames)
-  stability_frames: 3      # Require N consecutive detections before accepting
-  lock_window_px: 120      # Only accept detections within this radius of last pos
-  jump_reject_px: 60       # Reject single-frame teleports larger than this
-  kalman_process_noise: 2.0   # Higher = more responsive, lower = smoother
-  kalman_measurement_noise: 8.0  # Higher = trusts model more, lower = trusts camera
-  median_window: 5         # Median filter window (odd number)
-  # HSV fallback (used to re-acquire pen if object tracker loses it)
-  hsv_lower: [40, 100, 100]
-  hsv_upper: [80, 255, 255]
-
-# Swing Detection Parameters - Tuned for mini-golf pen swings
+  algorithm: csrt
+  backend: cpu
+  min_contour_area: 50
+  max_contour_area: 8000
+  smooth_frames: 5
+  stability_frames: 3
+  lock_window_px: 124.0
+  jump_reject_px: 60
+  kalman_process_noise: 2.0
+  kalman_measurement_noise: 8.0
+  median_window: 5
+  hsv_lower:
+  - 133
+  - 87
+  - 82
+  hsv_upper:
+  - 179
+  - 247
+  - 242
 swing_detection:
   min_swing_frames: 6
-  start_speed_threshold: 8.0        # px/s - lowered for small pen swings
-  impact_speed_threshold: 18.0      # px/s - peak speed at impact
+  start_speed_threshold: 8.0
+  impact_speed_threshold: 18.0
   follow_through_frames: 12
-  cooldown_frames: 25               # Frames before next swing allowed
-
-# Physics Mapping - Maps swing metrics to shot data
+  cooldown_frames: 25
 physics:
   smash_factor: 1.45
   max_club_speed_mph: 120
-  pixels_to_mph_scale: 0.3          # Converts peak px/s to club speed mph
-  launch_angle_range: [5, 35]       # degrees
-  horizontal_range: [-15, 15]       # degrees
-  spin_axis_range: [-20, 20]        # degrees
+  pixels_to_mph_scale: 0.3
+  launch_angle_range:
+  - 5
+  - 35
+  horizontal_range:
+  - -15
+  - 15
+  spin_axis_range:
+  - -20
+  - 20
   base_spin_rpm: 2500
   spin_loft_factor: 50
-
-# Display Settings
 display:
   show_camera_feed: true
   show_trajectory: true
   show_debug_info: true
   trajectory_length: 30
-  window_name: "OpenGolfSim Pen Swing Tracker"
-
-# Calibration
+  window_name: OpenGolfSim Pen Swing Tracker
 calibration:
   camera_distance_m: 2.0
   camera_fov_h: 60

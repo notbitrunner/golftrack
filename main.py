@@ -52,6 +52,7 @@ class VideoWidget(QWidget):
         self._calibrated_color = None
         self._roi_rect = None           # (wx, wy, ww, wh) widget coords
         self._roi_selecting = False
+        self._roi_start = None          # widget coords of drag start
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
 
@@ -826,9 +827,9 @@ class SwingTrackerApp(QMainWindow):
 
     def _on_roi_finished(self, wx, wy):
         # Convert widget release coords back to frame coords
-        if self.tracker._roi_rect is None:
+        if self.video._roi_rect is None:
             return
-        rx, ry, rw, rh = self.tracker._roi_rect
+        rx, ry, rw, rh = self.video._roi_rect
         # Normalize
         if rw < 0:
             rx += rw
