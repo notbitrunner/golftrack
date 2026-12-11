@@ -30,7 +30,7 @@ from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QImage, QPixmap, QColor, QPainter, QPen, QBrush
 
 from ogs_client import OpenGolfSimClient
-from object_tracker import ObjectTracker, cuda_available, openvino_available
+from object_tracker import ObjectTracker, KalmanFilter2D, cuda_available, openvino_available
 from swing_detector import SwingDetector
 from physics_mapper import PhysicsMapper
 
@@ -1118,14 +1118,17 @@ class SwingTrackerApp(QMainWindow):
         )
         self.tracker._median.reset()
         self.tracker._flow_tracker.reset()
+        self.tracker._flow_tracker_grip.reset()
         self.tracker._ema_x = None
         self.tracker._ema_y = None
         self.tracker._stable_count = 0
         self.tracker._last_good_pos = None
         self.tracker._locked = False
+        self.tracker._init_failed = False
         self.tracker._tracker_active = False
         self.tracker._tracker = None
         self.tracker._flow_active = False
+        self.tracker._flow_active_grip = False
         self.video.set_roi(None)
         self._swing_speed_px_per_s = 0.0
         self.status.showMessage("Tracker reset - select the pen again")

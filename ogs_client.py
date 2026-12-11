@@ -68,7 +68,9 @@ class OpenGolfSimClient:
         """Close TCP connection."""
         self._running = False
         self._connected = False
-        if self._recv_thread and self._recv_thread.is_alive():
+        # Avoid joining the current thread (called from _recv_loop on error)
+        import threading
+        if self._recv_thread and self._recv_thread.is_alive() and threading.current_thread() is not self._recv_thread:
             self._recv_thread.join(timeout=2)
         if self._sock:
             try:

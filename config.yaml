@@ -9,7 +9,7 @@ camera:
   fps: 60
 object_tracking:
   algorithm: mosse
-  backend: cpu
+  backend: npu
   min_contour_area: 50
   max_contour_area: 8000
   smooth_frames: 5
@@ -20,16 +20,17 @@ object_tracking:
   kalman_measurement_noise: 8.0
   median_window: 5
   hsv_lower:
-  - 139
-  - 66
-  - 144
+  - 138
+  - 100
+  - 149
   hsv_upper:
   - 179
-  - 226
+  - 255
   - 255
   openvino_model_xml: null
   openvino_device: NPU
   openvino_confidence: 0.5
+  two_point_tracking: false
 swing_detection:
   min_swing_frames: 6
   start_speed_threshold: 8.0

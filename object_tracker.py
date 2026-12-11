@@ -387,6 +387,9 @@ class ObjectTracker:
         self._last_good_pos = None
         self._locked = False
 
+        # Tracker init state
+        self._init_failed = False
+
         # HSV fallback
         self._ema_x = None
         self._ema_y = None
@@ -509,6 +512,7 @@ class ObjectTracker:
     def set_roi_from_rect(self, x, y, w, h):
         self._tracker_roi = (int(x), int(y), int(w), int(h))
         self._roi_initialized = True
+        self._init_failed = False
         self._init_tracker()
         self._selecting_roi = False
         self._roi_rect = None
@@ -518,6 +522,8 @@ class ObjectTracker:
         self._selecting_grip = False
 
     def _init_tracker(self):
+        if self._init_failed:
+            return
         if not self._roi_initialized or self._tracker_roi is None:
             return
         if self._tracker_active:
@@ -536,6 +542,7 @@ class ObjectTracker:
             self._tracker_roi = (x, y, w, h)
             ok = self._tracker.init(self._current_frame, (x, y, w, h))
             if ok:
+                self._init_failed = False
                 self._tracker_active = True
                 self._tracker_fail_count = 0
                 cx = x + w / 2
@@ -551,6 +558,11 @@ class ObjectTracker:
                     process_noise=self.kalman_process_noise,
                     measurement_noise=self.kalman_measurement_noise,
                 )
+                self._kalman_grip = KalmanFilter2D(
+                    dt=1.0 / self.fps,
+                    process_noise=self.kalman_process_noise,
+                    measurement_noise=self.kalman_measurement_noise,
+                )
                 self._median.reset()
                 self._ema_x = cx
                 self._ema_y = cy
@@ -560,13 +572,13 @@ class ObjectTracker:
                 self._flow_active = True
                 logger.info("Tracker initialized at ROI %s", self._tracker_roi)
             else:
-                logger.warning("Tracker init failed")
+                logger.warning("Tracker init failed - ROI may be invalid or frame empty")
                 self._tracker_active = False
-                self._roi_initialized = False
+                self._init_failed = True
         except Exception as e:
             logger.error("Tracker init error: %s", e)
             self._tracker_active = False
-            self._roi_initialized = False
+            self._init_failed = True
 
     # ------------------------------------------------------------------ #
     # Frame processing
