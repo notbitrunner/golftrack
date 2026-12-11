@@ -3,12 +3,18 @@
 Object-based computer vision pen swing tracker that sends shot data to OpenGolfSim
 via the Developer API (TCP port 3111).
 
-Click and drag on the camera feed to select the pen as a tracking object.
-The tracker (CSRT/KCF/MOSSE) follows it across frames with Kalman + median filtering.
+Features:
+- Object tracking (CSRT/KCF/MOSSE) with ROI selection
+- Optical flow fallback when tracker loses target
+- Two-point tracking: pen tip + grip end for real face angle estimation
+- Kalman filter + median filter + position locking for stability
+- OpenVINO NPU backend support
+- Auto-calibration wizard for pixels-to-mph speed calibration
 """
 
 import sys
 import logging
+import math
 import yaml
 
 import cv2
@@ -18,7 +24,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QCheckBox, QGroupBox, QGridLayout,
     QStatusBar, QMessageBox, QDoubleSpinBox, QScrollArea, QFrame, QSpinBox,
-    QLineEdit
+    QLineEdit, QDialog, QDialogButtonBox
 )
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QImage, QPixmap, QColor, QPainter, QPen, QBrush
@@ -33,6 +39,108 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("golftrack")
+
+
+class CalibrationWizard(QDialog):
+    """Step-by-step calibration: pixels-to-mph and swing thresholds."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Calibration Wizard")
+        self.setMinimumWidth(450)
+
+        self._step = 0
+        self._measured_speed_px_per_s = None
+        self._known_club_speed_mph = None
+
+        layout = QVBoxLayout(self)
+
+        self.lbl_instruction = QLabel("")
+        self.lbl_instruction.setWordWrap(True)
+        self.lbl_instruction.setStyleSheet("font-size: 13px; padding: 10px;")
+        layout.addWidget(self.lbl_instruction)
+
+        self.lbl_value = QLabel("")
+        self.lbl_value.setStyleSheet("font-size: 12px; color: #0ff; padding: 5px;")
+        layout.addWidget(self.lbl_value)
+
+        # Input for known club speed
+        self.spn_known_speed = QDoubleSpinBox()
+        self.spn_known_speed.setRange(1.0, 200.0)
+        self.spn_known_speed.setValue(30.0)
+        self.spn_known_speed.setSuffix(" mph")
+        self.spn_known_speed.setDecimals(1)
+        layout.addWidget(QLabel("Your known club speed (mph):"))
+        layout.addWidget(self.spn_known_speed)
+        self.spn_known_speed.hide()
+
+        self.btn_next = QPushButton("Start Calibration")
+        self.btn_next.clicked.connect(self._next_step)
+        layout.addWidget(self.btn_next)
+
+        self.button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+        self._update_step()
+
+    def _update_step(self):
+        if self._step == 0:
+            self.lbl_instruction.setText(
+                "Step 1: Measure your pen swing speed in pixels/second.\n"
+                "Make a normal pen swing while watching the 'Max speed' readout.\n"
+                "Click 'Capture Speed' when you've swung at your normal pace."
+            )
+            self.lbl_value.setText("")
+            self.spn_known_speed.hide()
+            self.btn_next.setText("Capture Speed")
+        elif self._step == 1:
+            self.lbl_instruction.setText(
+                "Step 2: Enter your known club speed.\n"
+                "If you don't know it, estimate based on your swing effort:\n"
+                "  Gentle putt: 15-25 mph\n  Normal chip: 25-40 mph\n  Full swing: 40-60 mph"
+            )
+            self.spn_known_speed.show()
+            self.btn_next.setText("Calculate Calibration")
+        elif self._step == 2:
+            factor = self._compute_factor()
+            self.lbl_instruction.setText(
+                "Calibration complete!\n"
+                "Speed calibration factor: %.3f\n"
+                "This will be applied to all future swing measurements."
+                % factor
+            )
+            self.lbl_value.setText("Factor: %.3f" % factor)
+            self.spn_known_speed.hide()
+            self.btn_next.setText("Finish")
+        else:
+            self.accept()
+
+    def _compute_factor(self):
+        if self._measured_speed_px_per_s and self._known_club_speed_mph:
+            # club_speed_mph = px_per_s * pixels_to_mph_scale * factor
+            # factor = club_speed_mph / (px_per_s * pixels_to_mph_scale)
+            base_scale = 0.3  # default pixels_to_mph_scale
+            return self._known_club_speed_mph / (self._measured_speed_px_per_s * base_scale)
+        return 1.0
+
+    def set_measured_speed(self, px_per_s: float):
+        self._measured_speed_px_per_s = px_per_s
+        self.lbl_value.setText("Measured: %.1f px/s" % px_per_s)
+
+    def _next_step(self):
+        if self._step == 0:
+            # Capture current max speed from parent
+            parent = self.parent()
+            if parent and hasattr(parent, '_swing_speed_px_per_s'):
+                self.set_measured_speed(parent._swing_speed_px_per_s)
+            self._step = 1
+        elif self._step == 1:
+            self._known_club_speed_mph = self.spn_known_speed.value()
+            self._step = 2
+        else:
+            self.accept()
+        self._update_step()
 
 
 class VideoWidget(QWidget):
@@ -53,7 +161,7 @@ class VideoWidget(QWidget):
         self._calibrated_color = None
         self._roi_rect = None           # (wx, wy, ww, wh) widget coords
         self._roi_selecting = False
-        self._roi_start = None          # widget coords of drag start
+        self._roi_start = None
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
 
@@ -183,7 +291,7 @@ class Bridge(QObject):
     connected_changed = pyqtSignal(bool)
     error = pyqtSignal(str)
     calibrated = pyqtSignal(tuple, tuple)
-    roi_selected = pyqtSignal(tuple)
+    roi_selected = pyqtSignal(object)
 
 
 class SwingTrackerApp(QMainWindow):
@@ -205,7 +313,7 @@ class SwingTrackerApp(QMainWindow):
         self.ogs.on_player_update = self._on_player_update
         self.ogs.on_shot_result = self._on_shot_result
 
-        # Object tracker (replaces HSV-only PenTracker)
+        # Object tracker
         cam_cfg = self.config.get("camera", {})
         track_cfg = self.config.get("object_tracking", {})
         self.tracker = ObjectTracker(
@@ -229,6 +337,8 @@ class SwingTrackerApp(QMainWindow):
             openvino_model_xml=track_cfg.get("openvino_model_xml"),
             openvino_device=track_cfg.get("openvino_device", "NPU"),
             openvino_confidence=track_cfg.get("openvino_confidence", 0.5),
+            two_point_tracking=track_cfg.get("two_point_tracking", False),
+            grip_offset_px=track_cfg.get("grip_offset_px", 40),
         )
         self.tracker.on_frame = self._on_tracker_frame
         self.tracker.on_position = self._on_tracker_position
@@ -256,6 +366,7 @@ class SwingTrackerApp(QMainWindow):
             base_spin_rpm=phys_cfg.get("base_spin_rpm", 2500.0),
             spin_loft_factor=phys_cfg.get("spin_loft_factor", 50.0),
             pixels_to_mph_scale=phys_cfg.get("pixels_to_mph_scale", 0.3),
+            speed_calibration_factor=phys_cfg.get("speed_calibration_factor", 1.0),
         )
 
         # UI state
@@ -265,6 +376,9 @@ class SwingTrackerApp(QMainWindow):
         self._swing_count = 0
         self._current_frame = None
         self._show_mask = False
+        self._swing_speed_px_per_s = 0.0  # for calibration wizard
+        self._two_point_mode = False
+        self._awaiting_grip_roi = False
 
         self._build_ui()
         self._connect_signals()
@@ -299,7 +413,7 @@ class SwingTrackerApp(QMainWindow):
     # ------------------------------------------------------------------ #
     def _build_ui(self):
         self.setWindowTitle("OpenGolfSim Pen Swing Tracker")
-        self.resize(1350, 950)
+        self.resize(1400, 950)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -329,7 +443,7 @@ class SwingTrackerApp(QMainWindow):
         left.addWidget(self.video)
 
         # Calibration hint
-        self.lbl_hint = QLabel("Click and drag on the pen to select it as a tracking object")
+        self.lbl_hint = QLabel("Click and drag on the pen tip to select it as a tracking object")
         self.lbl_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_hint.setStyleSheet("color: #aaa; font-style: italic; padding: 6px;")
         left.addWidget(self.lbl_hint)
@@ -367,6 +481,9 @@ class SwingTrackerApp(QMainWindow):
         self.chk_show_mask = QCheckBox("Show HSV fallback mask (debug)")
         self.chk_show_mask.stateChanged.connect(self._toggle_mask)
         vgl.addWidget(self.chk_show_mask, 1, 0, 1, 2)
+        self.chk_two_point = QCheckBox("Two-point tracking (tip + grip)")
+        self.chk_two_point.stateChanged.connect(self._toggle_two_point)
+        vgl.addWidget(self.chk_two_point, 2, 0, 1, 2)
         left.addWidget(view_grp)
 
         # Object tracking config
@@ -400,73 +517,90 @@ class SwingTrackerApp(QMainWindow):
         self.txt_ov_model.textChanged.connect(self._change_ov_model)
         dgl.addWidget(self.txt_ov_model, 2, 1, 1, 3)
 
-        dgl.addWidget(QLabel("Min area:"), 2, 0)
+        dgl.addWidget(QLabel("Min area:"), 3, 0)
         self.spn_min_area = QSpinBox()
         self.spn_min_area.setRange(5, 5000)
         self.spn_min_area.setValue(self.tracker.min_contour_area)
         self.spn_min_area.valueChanged.connect(lambda v: self._set_tracker("min_contour_area", v))
-        dgl.addWidget(self.spn_min_area, 2, 1)
+        dgl.addWidget(self.spn_min_area, 3, 1)
 
-        dgl.addWidget(QLabel("Max area:"), 2, 2)
+        dgl.addWidget(QLabel("Max area:"), 3, 2)
         self.spn_max_area = QSpinBox()
         self.spn_max_area.setRange(100, 50000)
         self.spn_max_area.setValue(self.tracker.max_contour_area)
         self.spn_max_area.valueChanged.connect(lambda v: self._set_tracker("max_contour_area", v))
-        dgl.addWidget(self.spn_max_area, 2, 3)
+        dgl.addWidget(self.spn_max_area, 3, 3)
 
-        dgl.addWidget(QLabel("Stability (frames):"), 3, 0)
+        dgl.addWidget(QLabel("Stability (frames):"), 4, 0)
         self.spn_stability = QSpinBox()
         self.spn_stability.setRange(1, 10)
         self.spn_stability.setValue(self.tracker.stability_frames)
         self.spn_stability.valueChanged.connect(lambda v: self._set_tracker("stability_frames", v))
-        dgl.addWidget(self.spn_stability, 3, 1)
+        dgl.addWidget(self.spn_stability, 4, 1)
 
-        dgl.addWidget(QLabel("Smooth (frames):"), 3, 2)
+        dgl.addWidget(QLabel("Smooth (frames):"), 4, 2)
         self.spn_smooth = QSpinBox()
         self.spn_smooth.setRange(1, 10)
         self.spn_smooth.setValue(self.tracker.smooth_frames)
         self.spn_smooth.valueChanged.connect(lambda v: self._set_tracker("smooth_frames", v))
-        dgl.addWidget(self.spn_smooth, 3, 3)
+        dgl.addWidget(self.spn_smooth, 4, 3)
 
-        dgl.addWidget(QLabel("Lock window (px):"), 4, 0)
+        dgl.addWidget(QLabel("Lock window (px):"), 5, 0)
         self.spn_lock = QDoubleSpinBox()
         self.spn_lock.setRange(20, 500)
         self.spn_lock.setValue(self.tracker.lock_window_px)
         self.spn_lock.setDecimals(0)
         self.spn_lock.valueChanged.connect(lambda v: self._set_tracker("lock_window_px", v))
-        dgl.addWidget(self.spn_lock, 4, 1)
+        dgl.addWidget(self.spn_lock, 5, 1)
 
-        dgl.addWidget(QLabel("Jump reject (px):"), 4, 2)
+        dgl.addWidget(QLabel("Jump reject (px):"), 5, 2)
         self.spn_jump = QDoubleSpinBox()
         self.spn_jump.setRange(10, 300)
         self.spn_jump.setValue(self.tracker.jump_reject_px)
         self.spn_jump.setDecimals(0)
         self.spn_jump.valueChanged.connect(lambda v: self._set_tracker("jump_reject_px", v))
-        dgl.addWidget(self.spn_jump, 4, 3)
+        dgl.addWidget(self.spn_jump, 5, 3)
 
-        dgl.addWidget(QLabel("Kalman proc noise:"), 5, 0)
+        dgl.addWidget(QLabel("Kalman proc noise:"), 6, 0)
         self.spn_kalman_q = QDoubleSpinBox()
         self.spn_kalman_q.setRange(0.1, 20.0)
         self.spn_kalman_q.setValue(self.tracker.kalman_process_noise)
         self.spn_kalman_q.setDecimals(1)
         self.spn_kalman_q.valueChanged.connect(lambda v: self._set_tracker("kalman_process_noise", v))
-        dgl.addWidget(self.spn_kalman_q, 5, 1)
+        dgl.addWidget(self.spn_kalman_q, 6, 1)
 
-        dgl.addWidget(QLabel("Kalman meas noise:"), 5, 2)
+        dgl.addWidget(QLabel("Kalman meas noise:"), 6, 2)
         self.spn_kalman_r = QDoubleSpinBox()
         self.spn_kalman_r.setRange(1.0, 50.0)
         self.spn_kalman_r.setValue(self.tracker.kalman_measurement_noise)
         self.spn_kalman_r.setDecimals(0)
         self.spn_kalman_r.valueChanged.connect(lambda v: self._set_tracker("kalman_measurement_noise", v))
-        dgl.addWidget(self.spn_kalman_r, 5, 3)
+        dgl.addWidget(self.spn_kalman_r, 6, 3)
 
-        self.btn_select_obj = QPushButton("Select Object (drag on pen)")
-        self.btn_select_obj.clicked.connect(self._start_roi_selection)
-        dgl.addWidget(self.btn_select_obj, 6, 0, 1, 2)
+        dgl.addWidget(QLabel("Speed calibration:"), 7, 0)
+        self.spn_speed_cal = QDoubleSpinBox()
+        self.spn_speed_cal.setRange(0.1, 5.0)
+        self.spn_speed_cal.setValue(self.mapper.speed_calibration_factor)
+        self.spn_speed_cal.setDecimals(3)
+        self.spn_speed_cal.valueChanged.connect(self._set_speed_calibration)
+        dgl.addWidget(self.spn_speed_cal, 7, 1)
+
+        self.btn_select_tip = QPushButton("Select Pen TIP (drag)")
+        self.btn_select_tip.clicked.connect(self._select_tip_roi)
+        dgl.addWidget(self.btn_select_tip, 8, 0, 1, 2)
+
+        self.btn_select_grip = QPushButton("Select Grip END (drag)")
+        self.btn_select_grip.clicked.connect(self._select_grip_roi)
+        self.btn_select_grip.setEnabled(False)
+        dgl.addWidget(self.btn_select_grip, 8, 2, 1, 2)
+
+        self.btn_cal_wizard = QPushButton("Calibration Wizard")
+        self.btn_cal_wizard.clicked.connect(self._open_calibration_wizard)
+        dgl.addWidget(self.btn_cal_wizard, 9, 0, 1, 2)
 
         self.btn_reset_tracker = QPushButton("Reset Tracker")
         self.btn_reset_tracker.clicked.connect(self._reset_tracker)
-        dgl.addWidget(self.btn_reset_tracker, 6, 2, 1, 2)
+        dgl.addWidget(self.btn_reset_tracker, 9, 2, 1, 2)
 
         left.addWidget(det_grp)
 
@@ -511,11 +645,12 @@ class SwingTrackerApp(QMainWindow):
         sgrid.setSpacing(6)
         self.lbl_swings = QLabel("Swings: 0")
         self.lbl_speed = QLabel("Max speed: -- px/s")
+        self.lbl_face = QLabel("Face angle: -- deg")
         self.lbl_ballspeed = QLabel("Ball speed: -- mph")
         self.lbl_launch = QLabel("Launch: -- deg")
         self.lbl_spin = QLabel("Spin: -- rpm")
-        for i, w in enumerate([self.lbl_swings, self.lbl_speed, self.lbl_ballspeed,
-                               self.lbl_launch, self.lbl_spin]):
+        for i, w in enumerate([self.lbl_swings, self.lbl_speed, self.lbl_face,
+                               self.lbl_ballspeed, self.lbl_launch, self.lbl_spin]):
             sgrid.addWidget(w, i // 2, i % 2)
         left.addWidget(stats)
 
@@ -572,7 +707,7 @@ class SwingTrackerApp(QMainWindow):
         # Status bar
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("Ready - select the pen as an object to begin tracking")
+        self.status.showMessage("Ready - select the pen tip as an object to begin tracking")
 
         # Bridge signals
         self.bridge.frame_ready.connect(self._update_video)
@@ -599,6 +734,11 @@ class SwingTrackerApp(QMainWindow):
     def _set_tracker(self, attr, value):
         setattr(self.tracker, attr, value)
         self.config.setdefault("object_tracking", {})[attr] = value
+        self._save_config()
+
+    def _set_speed_calibration(self, value):
+        self.mapper.speed_calibration_factor = value
+        self.config.setdefault("physics", {})["speed_calibration_factor"] = value
         self._save_config()
 
     # ------------------------------------------------------------------ #
@@ -680,7 +820,7 @@ class SwingTrackerApp(QMainWindow):
                 self._capture_timer.start(max(1, int(1000 / self.tracker.fps)))
                 self.btn_start_camera.setChecked(True)
                 self.btn_start_camera.setText("Stop Camera")
-                self.status.showMessage("Camera started - drag on the pen to select it")
+                self.status.showMessage("Camera started - drag on the pen tip to select it")
             else:
                 QMessageBox.warning(self, "Camera Error",
                                     "Could not start webcam. Check that no other app "
@@ -698,6 +838,14 @@ class SwingTrackerApp(QMainWindow):
         self._latest_position = pos
         if pos is not None:
             self.lbl_conf.setText("Confidence: %.0f%%" % (pos.confidence * 100))
+            # Track max speed for calibration wizard
+            if len(self.tracker.positions) > 1:
+                prev = self.tracker.positions[-2]
+                dt = pos.timestamp - prev.timestamp
+                if dt > 0:
+                    dist = math.hypot(pos.x - prev.x, pos.y - prev.y)
+                    speed = dist / dt
+                    self._swing_speed_px_per_s = max(self._swing_speed_px_per_s, speed)
         else:
             self.lbl_conf.setText("Confidence: --")
         if self.detector:
@@ -725,7 +873,6 @@ class SwingTrackerApp(QMainWindow):
         if self.tracker._tracker_roi is not None:
             x, y, wd, ht = self.tracker._tracker_roi
             fw, fh = self._current_frame.shape[1], self._current_frame.shape[0]
-            # Map frame ROI to widget coords
             pw = self.video.width()
             ph = self.video.height()
             if not self.video._pixmap.isNull():
@@ -743,6 +890,18 @@ class SwingTrackerApp(QMainWindow):
 
     def _toggle_mask(self):
         pass
+
+    def _toggle_two_point(self, state):
+        self._two_point_mode = state == Qt.CheckState.Checked
+        self.tracker.two_point_tracking = self._two_point_mode
+        self.config.setdefault("object_tracking", {})["two_point_tracking"] = self._two_point_mode
+        self._save_config()
+        if self._two_point_mode:
+            self.status.showMessage("Two-point mode: select TIP, then GRIP END")
+            self.btn_select_tip.setEnabled(True)
+            self.btn_select_grip.setEnabled(False)
+        else:
+            self.btn_select_grip.setEnabled(False)
 
     # ------------------------------------------------------------------ #
     # Click-to-calibrate (HSV fallback calibration)
@@ -824,14 +983,25 @@ class SwingTrackerApp(QMainWindow):
     # ------------------------------------------------------------------ #
     # ROI selection (object tracking)
     # ------------------------------------------------------------------ #
-    def _start_roi_selection(self):
+    def _select_tip_roi(self):
         if not self.tracker._running:
             QMessageBox.warning(self, "Camera Not Running", "Start the camera first.")
             return
         self.tracker.start_roi_selection()
         self.video._roi_selecting = True
         self.video.set_roi(None)
-        self.status.showMessage("Click and drag on the pen to select it as a tracking object")
+        self._awaiting_grip_roi = False
+        self.status.showMessage("Click and drag on the pen TIP to select it")
+
+    def _select_grip_roi(self):
+        if not self.tracker._running:
+            QMessageBox.warning(self, "Camera Not Running", "Start the camera first.")
+            return
+        self.tracker.start_roi_selection()
+        self.video._roi_selecting = True
+        self.video.set_roi(None)
+        self._awaiting_grip_roi = True
+        self.status.showMessage("Click and drag on the pen GRIP END to select it")
 
     def _on_roi_started(self, wx, wy):
         pass
@@ -840,11 +1010,9 @@ class SwingTrackerApp(QMainWindow):
         pass
 
     def _on_roi_finished(self, wx, wy):
-        # Convert widget release coords back to frame coords
         if self.video._roi_rect is None:
             return
         rx, ry, rw, rh = self.video._roi_rect
-        # Normalize
         if rw < 0:
             rx += rw
             rw = -rw
@@ -852,7 +1020,6 @@ class SwingTrackerApp(QMainWindow):
             ry += rh
             rh = -rh
         if rw > 10 and rh > 10:
-            # Map widget ROI to frame coords
             pw = self.video.width()
             ph = self.video.height()
             if not self.video._pixmap.isNull():
@@ -869,10 +1036,21 @@ class SwingTrackerApp(QMainWindow):
                 frame_h, frame_w = self._current_frame.shape[:2]
                 fx = min(fx, frame_w - fw)
                 fy = min(fy, frame_h - fh)
-                self.tracker.set_roi_from_rect(fx, fy, fw, fh)
-                self.status.showMessage(
-                    "Object selected at frame(%d,%d,%d,%d) - tracker active" % (fx, fy, fw, fh)
-                )
+
+                if self._awaiting_grip_roi:
+                    self.tracker.set_grip_roi_from_rect(fx, fy, fw, fh)
+                    self.status.showMessage(
+                        "Grip ROI selected at frame(%d,%d,%d,%d)" % (fx, fy, fw, fh)
+                    )
+                    self._awaiting_grip_roi = False
+                    self.btn_select_grip.setEnabled(False)
+                else:
+                    self.tracker.set_roi_from_rect(fx, fy, fw, fh)
+                    self.status.showMessage(
+                        "Tip ROI selected at frame(%d,%d,%d,%d) - tracker active" % (fx, fy, fw, fh)
+                    )
+                    if self._two_point_mode:
+                        self.btn_select_grip.setEnabled(True)
 
     def _on_roi_selected(self, roi):
         self.bridge.roi_selected.emit(roi)
@@ -917,14 +1095,12 @@ class SwingTrackerApp(QMainWindow):
         self.tracker._ov_model_xml = text if text else None
         self.config.setdefault("object_tracking", {})["openvino_model_xml"] = text if text else None
         self._save_config()
-        # Re-initialize OpenVINO if NPU backend is active
         if self.tracker.backend == "npu" and self.tracker._running:
             self.tracker._ov_detector = None
             self.tracker._init_openvino()
             self.status.showMessage("OpenVINO model reloaded: %s" % self.tracker.backend_info)
 
     def _change_method(self, text):
-        # Object tracker is always active; this mainly toggles HSV fallback vs MediaPipe
         use_mp = text.startswith("MediaPipe")
         self.tracker.use_mediapipe = use_mp
         self.status.showMessage("Tracking method: %s" % text)
@@ -935,7 +1111,13 @@ class SwingTrackerApp(QMainWindow):
             process_noise=self.tracker.kalman_process_noise,
             measurement_noise=self.tracker.kalman_measurement_noise,
         )
+        self.tracker._kalman_grip = KalmanFilter2D(
+            dt=1.0 / self.tracker.fps,
+            process_noise=self.tracker.kalman_process_noise,
+            measurement_noise=self.tracker.kalman_measurement_noise,
+        )
         self.tracker._median.reset()
+        self.tracker._flow_tracker.reset()
         self.tracker._ema_x = None
         self.tracker._ema_y = None
         self.tracker._stable_count = 0
@@ -943,8 +1125,24 @@ class SwingTrackerApp(QMainWindow):
         self.tracker._locked = False
         self.tracker._tracker_active = False
         self.tracker._tracker = None
+        self.tracker._flow_active = False
         self.video.set_roi(None)
+        self._swing_speed_px_per_s = 0.0
         self.status.showMessage("Tracker reset - select the pen again")
+
+    # ------------------------------------------------------------------ #
+    # Calibration wizard
+    # ------------------------------------------------------------------ #
+    def _open_calibration_wizard(self):
+        dlg = CalibrationWizard(self)
+        dlg.set_measured_speed(self._swing_speed_px_per_s)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            factor = dlg._compute_factor()
+            self.mapper.speed_calibration_factor = factor
+            self.config.setdefault("physics", {})["speed_calibration_factor"] = factor
+            self.spn_speed_cal.setValue(factor)
+            self._save_config()
+            self.status.showMessage("Calibration saved: factor = %.3f" % factor)
 
     # ------------------------------------------------------------------ #
     # Swing handling
@@ -953,6 +1151,7 @@ class SwingTrackerApp(QMainWindow):
         self._swing_count += 1
         self.lbl_swings.setText("Swings: %d" % self._swing_count)
         self.lbl_speed.setText("Max speed: %.1f px/s" % event.max_speed_px_per_frame)
+        self.lbl_face.setText("Face angle: %.1f deg" % event.face_angle_deg)
 
         shot = self.mapper.map_swing(event)
         self.lbl_ballspeed.setText("Ball speed: %.1f mph" % shot["ballSpeed"])

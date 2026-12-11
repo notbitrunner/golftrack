@@ -16,19 +16,19 @@ object_tracking:
   stability_frames: 3
   lock_window_px: 124.0
   jump_reject_px: 60
-  kalman_process_noise: 2.0
+  kalman_process_noise: 8.0
   kalman_measurement_noise: 8.0
   median_window: 5
   hsv_lower:
-  - 133
-  - 87
-  - 82
+  - 139
+  - 66
+  - 144
   hsv_upper:
   - 179
-  - 247
-  - 242
+  - 226
+  - 255
   openvino_model_xml: null
-  openvino_device: "NPU"
+  openvino_device: NPU
   openvino_confidence: 0.5
 swing_detection:
   min_swing_frames: 6

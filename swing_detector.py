@@ -26,8 +26,9 @@ class SwingEvent:
     avg_speed_px_per_frame: float
     impact_x: float
     impact_y: float
-    swing_path_angle_deg: float      # horizontal swing direction
+    swing_path_angle_deg: float      # horizontal swing direction (start -> impact)
     swing_plane_angle_deg: float     # vertical swing plane at impact
+    face_angle_deg: float = 0.0      # pen face angle at impact (from two-point tracking)
 
 
 class SwingDetector:
@@ -55,6 +56,7 @@ class SwingDetector:
         self._max_speed = 0.0
         self._speed_sum = 0.0
         self._impact_pos = None
+        self._impact_face_angle = 0.0
         self._cooldown_counter = 0
         self.__last_event = None
         self.on_swing_detected: Optional[Callable] = None
@@ -86,6 +88,8 @@ class SwingDetector:
                 self._max_speed = speed
                 self._speed_sum = speed
                 self._impact_pos = position
+                # Capture face angle at swing start (pen address position)
+                self._impact_face_angle = self._compute_face_angle(position)
             return None
 
         # In a swing
@@ -96,6 +100,7 @@ class SwingDetector:
         # Track impact = point near peak speed
         if speed >= self.impact_speed_threshold and speed >= self._max_speed * 0.75:
             self._impact_pos = position
+            self._impact_face_angle = self._compute_face_angle(position)
 
         # End swing when speed drops well below threshold
         if speed < self.start_speed_threshold * 0.4 or self._swing_frames > 150:
@@ -105,6 +110,21 @@ class SwingDetector:
             self.__last_event = None
             return event
         return None
+
+    def _compute_face_angle(self, position) -> float:
+        """Compute face angle from grip-to-tip vector.
+        
+        Face angle = angle of the pen relative to horizontal.
+        0° = pen pointing straight right (square to target)
+        Positive = face open (pointing up/right)
+        Negative = face closed (pointing down/right)
+        """
+        if position.grip_x is not None and position.grip_y is not None:
+            dx = position.x - position.grip_x
+            dy = position.y - position.grip_y
+            # In image coords, y increases downward; negate for Cartesian
+            return math.degrees(math.atan2(-dy, dx))
+        return 0.0
 
     def _finalize_swing(self, end_time: float):
         if self._swing_frames < self.min_swing_frames:
@@ -135,13 +155,14 @@ class SwingDetector:
             impact_y=self._impact_pos.y if self._impact_pos else 0.0,
             swing_path_angle_deg=path_angle,
             swing_plane_angle_deg=plane_angle,
+            face_angle_deg=self._impact_face_angle,
         )
         self._in_swing = False
         self.__last_event = event
         if self.on_swing_detected:
             self.on_swing_detected(event)
-        logger.info("Swing detected: max_speed=%.1f px/s, path=%.1f deg, plane=%.1f deg",
-                    self._max_speed, path_angle, plane_angle)
+        logger.info("Swing detected: max_speed=%.1f px/s, path=%.1f deg, plane=%.1f deg, face=%.1f deg",
+                    self._max_speed, path_angle, plane_angle, self._impact_face_angle)
 
     @property
     def in_swing(self) -> bool:

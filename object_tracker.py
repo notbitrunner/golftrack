@@ -3,10 +3,16 @@
 Uses OpenCV object tracking algorithms (CSRT, KCF, MOSSE) OR OpenVINO-based
 object detection on Intel NPU/CPU/GPU for tracking a pen tip.
 
+Features:
+- Optical flow fallback when tracker loses target (bridges brief occlusions)
+- Two-point tracking: pen tip + grip end for real face angle estimation
+- Kalman filter + median filter for smooth position output
+- Position locking + jump rejection to prevent false positives
+
 Backends:
-- CPU: OpenCV legacy trackers (CSRT/KCF/MOSSE) — always available
-- GPU: OpenCV CUDA trackers — only if OpenCV built with CUDA
-- NPU: OpenVINO object detection on Intel NPU — requires openvino package + model
+- CPU: OpenCV legacy trackers (always available)
+- GPU: OpenCV CUDA trackers (only if OpenCV built with CUDA)
+- NPU: OpenVINO object detection on Intel NPU
 """
 
 import cv2
@@ -24,11 +30,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PenPosition:
-    x: float
-    y: float
-    z: float
+    x: float          # tip x in pixels
+    y: float          # tip y in pixels
+    z: float          # depth proxy (contour area or bbox area)
     timestamp: float
-    confidence: float
+    confidence: float # 0..1 detection quality
+    grip_x: Optional[float] = None   # grip end x
+    grip_y: Optional[float] = None   # grip end y
 
 
 @dataclass
@@ -37,8 +45,9 @@ class SwingMetrics:
     avg_speed_px_per_frame: float
     impact_x: float
     impact_y: float
-    swing_path_angle_deg: float
-    swing_plane_angle_deg: float
+    swing_path_angle_deg: float      # horizontal swing direction
+    swing_plane_angle_deg: float     # vertical swing plane at impact
+    face_angle_deg: float            # pen face angle (from two-point tracking)
     duration_frames: int
     duration_seconds: float
 
@@ -111,7 +120,6 @@ class MedianFilter:
 
 
 def create_tracker(algorithm: str):
-    """Create an OpenCV tracker object by algorithm name."""
     alg = algorithm.lower()
     constructors = {
         "csrt": [lambda: cv2.TrackerCSRT_create(),
@@ -132,12 +140,10 @@ def create_tracker(algorithm: str):
         except Exception as e:
             logger.debug("Tracker constructor failed: %s", e)
             continue
-    raise RuntimeError(f"Could not create tracker '{algorithm}'. "
-                       "Install opencv-contrib-python for tracker support.")
+    raise RuntimeError(f"Could not create tracker '{algorithm}'")
 
 
 def cuda_available() -> bool:
-    """Check if OpenCV was built with CUDA support."""
     try:
         return cv2.cuda.getCudaEnabledDeviceCount() > 0
     except Exception:
@@ -145,7 +151,6 @@ def cuda_available() -> bool:
 
 
 def openvino_available() -> bool:
-    """Check if OpenVINO is installed."""
     try:
         import openvino  # noqa: F401
         return True
@@ -154,16 +159,10 @@ def openvino_available() -> bool:
 
 
 class OpenVINODetector:
-    """OpenVINO object detector running on Intel NPU/CPU/GPU.
-
-    Detects objects in frames using an OpenVINO IR model (.xml + .bin).
-    Detection results are used as measurements for the Kalman tracker.
-    """
-
     def __init__(self, model_xml: str, device: str = "NPU", confidence_threshold: float = 0.5):
         self.model_xml = model_xml
         self.model_bin = model_xml.replace(".xml", ".bin")
-        self.device = device  # "NPU", "CPU", "GPU", "AUTO"
+        self.device = device
         self.confidence_threshold = confidence_threshold
         self._core = None
         self._compiled_model = None
@@ -173,32 +172,26 @@ class OpenVINODetector:
         self._available = False
 
     def load(self) -> bool:
-        """Load and compile the OpenVINO model for the target device."""
         try:
             from openvino.runtime import Core
         except ImportError:
             logger.warning("OpenVINO not installed. Install with: pip install openvino")
             return False
-
         if not os.path.exists(self.model_xml):
             logger.warning("OpenVINO model not found: %s", self.model_xml)
             return False
         if not os.path.exists(self.model_bin):
             logger.warning("OpenVINO weights not found: %s", self.model_bin)
             return False
-
         try:
             self._core = Core()
-            # Check if requested device is available
             available_devices = self._core.available_devices
             logger.info("OpenVINO available devices: %s", available_devices)
             if self.device not in available_devices and self.device != "AUTO":
                 logger.warning("Device %s not available, falling back to CPU", self.device)
                 self.device = "CPU"
-
             model = self._core.read_model(model=self.model_xml, weights=self.model_bin)
             self._compiled_model = self._core.compile_model(model=model, device_name=self.device)
-
             inputs = self._compiled_model.inputs
             outputs = self._compiled_model.outputs
             self._input_layer = inputs[0]
@@ -212,41 +205,27 @@ class OpenVINODetector:
             return False
 
     def detect(self, frame: np.ndarray) -> List[Tuple[float, float, float, float, float]]:
-        """Run inference on frame. Returns list of (x1, y1, x2, y2, confidence)."""
         if not self._available or self._compiled_model is None:
             return []
-
         try:
             n, c, h, w = self._input_shape
-            # Preprocess: resize, normalize, HWC->CHW, add batch
             resized = cv2.resize(frame, (w, h))
             input_data = resized.transpose((2, 0, 1)).astype(np.float32)
             input_data = np.expand_dims(input_data, axis=0)
             input_data = input_data / 255.0
-
             results = self._compiled_model([input_data])[self._output_layer]
             detections = []
-
-            # Parse output - format depends on model (YOLO/SSD/etc.)
-            # This is a generic parser; adjust based on your model's output layout
             results = np.squeeze(results)
             if results.ndim == 1:
                 results = results.reshape(1, -1)
-
             for det in results:
-                # Common formats: [x1, y1, x2, y2, conf] or [conf, x1, y1, x2, y2]
                 if len(det) >= 5:
-                    # Try to detect format
                     if det[0] < 1.0 and det[1] < 1.0 and det[2] > 1.0 and det[3] > 1.0:
-                        # normalized coords [x1, y1, x2, y2, conf]
                         x1, y1, x2, y2, conf = det[0], det[1], det[2], det[3], det[4]
                     else:
-                        # [conf, x1, y1, x2, y2]
                         conf, x1, y1, x2, y2 = det[0], det[1], det[2], det[3], det[4]
-
                     if conf >= self.confidence_threshold:
                         detections.append((float(x1), float(y1), float(x2), float(y2), float(conf)))
-
             return detections
         except Exception as e:
             logger.error("OpenVINO detect error: %s", e)
@@ -257,9 +236,47 @@ class OpenVINODetector:
         return self._available
 
 
-class ObjectTracker:
-    """Object-based pen tracker with CPU/GPU/NPU backend selection."""
+class OpticalFlowTracker:
+    """Lucas-Kanade optical flow tracker for bridging tracking gaps."""
 
+    def __init__(self):
+        self._prev_frame = None
+        self._prev_points = None  # Nx1x2 float32 array
+        self._params = dict(
+            winSize=(21, 21),
+            maxLevel=3,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+        )
+
+    def init(self, frame: np.ndarray, points: List[Tuple[float, float]]):
+        """Initialize with points to track."""
+        self._prev_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        self._prev_points = np.array(points, dtype=np.float32).reshape(-1, 1, 2)
+
+    def update(self, frame: np.ndarray) -> Optional[List[Tuple[float, float]]]:
+        """Track points in new frame. Returns list of (x, y) or None if lost."""
+        if self._prev_frame is None or self._prev_points is None:
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        next_points, status, error = cv2.calcOpticalFlowPyrLK(
+            self._prev_frame, gray, self._prev_points, None, **self._params
+        )
+        if next_points is None:
+            return None
+        good_new = next_points[status == 1]
+        good_old = self._prev_points[status == 1]
+        if len(good_new) == 0:
+            return None
+        self._prev_frame = gray
+        self._prev_points = good_new.reshape(-1, 1, 2)
+        return [(float(p[0][0]), float(p[0][1])) for p in good_new]
+
+    def reset(self):
+        self._prev_frame = None
+        self._prev_points = None
+
+
+class ObjectTracker:
     def __init__(
         self,
         camera_id=0,
@@ -279,17 +296,19 @@ class ObjectTracker:
         median_window=5,
         hsv_lower=(40, 100, 100),
         hsv_upper=(80, 255, 255),
-        # OpenVINO NPU settings
-        openvino_model_xml: Optional[str] = None,
-        openvino_device: str = "NPU",
-        openvino_confidence: float = 0.5,
+        openvino_model_xml=None,
+        openvino_device="NPU",
+        openvino_confidence=0.5,
+        # Two-point tracking
+        two_point_tracking=False,
+        grip_offset_px=40,  # expected distance from tip to grip end
     ):
         self.camera_id = camera_id
         self.width = width
         self.height = height
         self.fps = fps
         self.algorithm = algorithm
-        self.backend = backend  # "cpu", "gpu", "npu"
+        self.backend = backend
         self.min_contour_area = min_contour_area
         self.max_contour_area = max_contour_area
         self.smooth_frames = max(1, smooth_frames)
@@ -302,6 +321,8 @@ class ObjectTracker:
         self.hsv_lower = np.array(hsv_lower, dtype=np.uint8)
         self.hsv_upper = np.array(hsv_upper, dtype=np.uint8)
         self.use_mediapipe = False
+        self.two_point_tracking = two_point_tracking
+        self.grip_offset_px = grip_offset_px
 
         self._cap = None
         self._running = False
@@ -310,9 +331,9 @@ class ObjectTracker:
         self._latest_position = None
         self._latest_mask = None
 
-        # Object tracker state (CPU/GPU backends)
+        # Object tracker state
         self._tracker = None
-        self._tracker_roi = None        # (x, y, w, h) in frame coords
+        self._tracker_roi = None
         self._tracker_active = False
         self._tracker_fail_count = 0
         self._max_tracker_fails = 10
@@ -324,10 +345,27 @@ class ObjectTracker:
         self._ov_device = openvino_device
         self._ov_confidence = openvino_confidence
 
+        # Optical flow fallback (tip)
+        self._flow_tracker = OpticalFlowTracker()
+        self._flow_active = False
+        self._flow_points = []  # [(x, y), ...] points being tracked by flow
+
+        # Optical flow for grip end (two-point tracking)
+        self._flow_tracker_grip = OpticalFlowTracker()
+        self._flow_active_grip = False
+        self._flow_points_grip = []
+        self._grip_kalman = KalmanFilter2D(
+            dt=1.0 / fps,
+            process_noise=kalman_process_noise,
+            measurement_noise=kalman_measurement_noise,
+        )
+
         # ROI selection state
         self._selecting_roi = False
         self._roi_start = None
         self._roi_rect = None
+        self._selecting_grip = False
+        self._grip_roi = None
 
         # Filters
         self._kalman = KalmanFilter2D(
@@ -336,13 +374,18 @@ class ObjectTracker:
             measurement_noise=kalman_measurement_noise,
         )
         self._median = MedianFilter(window_size=median_window)
+        self._kalman_grip = KalmanFilter2D(
+            dt=1.0 / fps,
+            process_noise=kalman_process_noise,
+            measurement_noise=kalman_measurement_noise,
+        )
 
         # Temporal stability
         self._stable_count = 0
         self._last_good_pos = None
         self._locked = False
 
-        # HSV fallback detector
+        # HSV fallback
         self._ema_x = None
         self._ema_y = None
 
@@ -384,14 +427,24 @@ class ObjectTracker:
                 process_noise=self.kalman_process_noise,
                 measurement_noise=self.kalman_measurement_noise,
             )
+            self._kalman_grip = KalmanFilter2D(
+                dt=1.0 / self.fps,
+                process_noise=self.kalman_process_noise,
+                measurement_noise=self.kalman_measurement_noise,
+            )
             self._median.reset()
+            self._flow_tracker.reset()
+            self._flow_active = False
+            self._flow_points = []
+            self._flow_tracker_grip.reset()
+            self._flow_active_grip = False
+            self._flow_points_grip = []
             self._stable_count = 0
             self._last_good_pos = None
             self._locked = False
             self._ema_x = None
             self._ema_y = None
 
-            # Initialize OpenVINO NPU detector if requested
             if self.backend == "npu":
                 self._init_openvino()
 
@@ -403,7 +456,6 @@ class ObjectTracker:
             return False
 
     def _init_openvino(self):
-        """Initialize OpenVINO detector for NPU inference."""
         if self._ov_detector is not None:
             return
         if not openvino_available():
@@ -434,24 +486,36 @@ class ObjectTracker:
         self._selecting_roi = True
         self._roi_start = None
         self._roi_rect = None
-        logger.info("ROI selection started - click and drag on the pen")
+        logger.info("ROI selection started - click and drag on the pen tip")
+
+    def start_two_point_roi(self):
+        """Select tip ROI first, then grip ROI."""
+        self._selecting_roi = True
+        self._roi_start = None
+        self._roi_rect = None
+        self._selecting_grip = False
+        self._grip_roi = None
+        logger.info("Two-point ROI: drag on pen TIP first")
 
     def cancel_roi_selection(self):
         self._selecting_roi = False
         self._roi_start = None
         self._roi_rect = None
+        self._selecting_grip = False
+        self._grip_roi = None
 
     def set_roi_from_rect(self, x, y, w, h):
-        """Manually set the tracking ROI and initialize the tracker."""
         self._tracker_roi = (int(x), int(y), int(w), int(h))
         self._roi_initialized = True
         self._init_tracker()
         self._selecting_roi = False
         self._roi_rect = None
 
+    def set_grip_roi_from_rect(self, x, y, w, h):
+        self._grip_roi = (int(x), int(y), int(w), int(h))
+        self._selecting_grip = False
+
     def _init_tracker(self):
-        """Create and initialize the object tracker with the current ROI.
-        Only runs once per ROI set - guarded by _roi_initialized."""
         if not self._roi_initialized or self._tracker_roi is None:
             return
         if self._tracker_active:
@@ -488,9 +552,13 @@ class ObjectTracker:
                 self._median.reset()
                 self._ema_x = cx
                 self._ema_y = cy
+                # Initialize optical flow with tip point
+                self._flow_tracker.init(self._current_frame, [(cx, cy)])
+                self._flow_points = [(cx, cy)]
+                self._flow_active = True
                 logger.info("Tracker initialized at ROI %s", self._tracker_roi)
             else:
-                logger.warning("Tracker init failed - ROI may be invalid or frame empty")
+                logger.warning("Tracker init failed")
                 self._tracker_active = False
                 self._roi_initialized = False
         except Exception as e:
@@ -524,59 +592,12 @@ class ObjectTracker:
         if now is None:
             now = time.time()
 
-        # ---- NPU / OpenVINO backend: object detection per frame ----
+        # ---- NPU / OpenVINO backend ----
         if self.backend == "npu" and self._ov_detector is not None and self._ov_detector.available:
-            detections = self._ov_detector.detect(frame)
-            if detections:
-                # Pick the detection closest to last good position (or largest if none)
-                best = None
-                best_score = -1
-                for (x1, y1, x2, y2, conf) in detections:
-                    cx = (x1 + x2) / 2
-                    cy = (y1 + y2) / 2
-                    area = (x2 - x1) * (y2 - y1)
-                    # Prefer detection near last good position
-                    if self._last_good_pos is not None:
-                        dist = math.hypot(cx - self._last_good_pos.x, cy - self._last_good_pos.y)
-                        score = conf * (1.0 / (1.0 + dist / 100.0))
-                    else:
-                        score = conf * min(1.0, area / 1000.0)
-                    if score > best_score:
-                        best_score = score
-                        best = (cx, cy, area, conf)
+            return self._detect_npu(frame, now)
 
-                if best is not None:
-                    cx, cy, area, conf = best
-                    kal_x, kal_y = self._kalman.update(cx, cy)
-                    med_x, med_y = self._median.update(kal_x, kal_y)
-
-                    self._stable_count += 1
-                    if self._stable_count < self.stability_frames:
-                        if self._last_good_pos is not None:
-                            return PenPosition(
-                                x=self._last_good_pos.x,
-                                y=self._last_good_pos.y,
-                                z=self._last_good_pos.z,
-                                timestamp=now,
-                                confidence=0.5,
-                            )
-                        return None
-
-                    self._locked = True
-                    self._last_good_pos = PenPosition(
-                        x=float(med_x), y=float(med_y), z=float(area),
-                        timestamp=now, confidence=conf
-                    )
-                    return self._last_good_pos
-
-            # No detection - decay stability
-            self._stable_count = max(0, self._stable_count - 1)
-            if self._stable_count <= 0:
-                self._last_good_pos = None
-                self._locked = False
-            return None
-
-        # ---- CPU/GPU backends: OpenCV object tracker ----
+        # ---- CPU/GPU: OpenCV object tracker + optical flow fallback ----
+        # Primary: object tracker
         if self._tracker_active and self._tracker is not None:
             ok, bbox = self._tracker.update(frame)
             if ok:
@@ -592,39 +613,68 @@ class ObjectTracker:
             if ok:
                 self._tracker_fail_count = 0
                 self._tracker_roi = (int(x), int(y), int(w), int(h))
+                self._flow_tracker.init(frame, [(cx, cy)])  # re-init flow with new position
+                self._flow_active = True
 
-                kal_x, kal_y = self._kalman.update(cx, cy)
-                med_x, med_y = self._median.update(kal_x, kal_y)
+                # Two-point tracking: track grip end via optical flow
+                grip_x = grip_y = None
+                if self.two_point_tracking and self._grip_roi is not None:
+                    gx, gy, gw, gh = self._grip_roi
+                    grip_cx = gx + gw / 2
+                    grip_cy = gy + gh / 2
+                    if not self._flow_active_grip:
+                        self._flow_tracker_grip.init(frame, [(grip_cx, grip_cy)])
+                        self._flow_points_grip = [(grip_cx, grip_cy)]
+                        self._flow_active_grip = True
+                    else:
+                        grip_flow = self._flow_tracker_grip.update(frame)
+                        if grip_flow:
+                            grip_cx, grip_cy = grip_flow[0]
+                        grip_x, grip_y = float(grip_cx), float(grip_cy)
 
-                self._stable_count += 1
-                if self._stable_count < self.stability_frames:
-                    if self._last_good_pos is not None:
-                        return PenPosition(
-                            x=self._last_good_pos.x,
-                            y=self._last_good_pos.y,
-                            z=self._last_good_pos.z,
-                            timestamp=now,
-                            confidence=0.5,
-                        )
-                    return None
-
-                self._locked = True
-                self._last_good_pos = PenPosition(
-                    x=float(med_x), y=float(med_y), z=float(w * h),
-                    timestamp=now, confidence=1.0
-                )
-                return self._last_good_pos
+                return self._finalize_position(cx, cy, w * h, now, 1.0,
+                                               grip_x=grip_x, grip_y=grip_y)
             else:
                 self._tracker_fail_count += 1
-                if self._tracker_fail_count >= self._max_tracker_fails:
-                    logger.warning("Tracker lost target after %d fails, switching to HSV fallback",
-                                   self._tracker_fail_count)
-                    self._tracker_active = False
-                    self._tracker = None
-                    self._roi_initialized = False
 
-        # Fallback: HSV color detection (re-acquire if tracker lost target)
-        if not self._tracker_active and self.backend != "npu":
+        # Fallback 1: Optical flow (bridges brief tracker loss)
+        if self._flow_active and self._flow_points:
+            flow_points = self._flow_tracker.update(frame)
+            if flow_points:
+                cx, cy = flow_points[0]
+                # Validate flow point against last good position
+                if self._last_good_pos is not None:
+                    jump = math.hypot(cx - self._last_good_pos.x, cy - self._last_good_pos.y)
+                    if jump > self.jump_reject_px * 3:
+                        self._flow_active = False
+                    else:
+                        self._tracker_fail_count += 1
+                        # Also track grip during flow fallback
+                        grip_x = grip_y = None
+                        if self.two_point_tracking and self._flow_active_grip:
+                            grip_flow = self._flow_tracker_grip.update(frame)
+                            if grip_flow:
+                                grip_x, grip_y = float(grip_flow[0][0]), float(grip_flow[0][1])
+                        return self._finalize_position(cx, cy, 0, now, 0.6,
+                                                       grip_x=grip_x, grip_y=grip_y)
+                else:
+                    grip_x = grip_y = None
+                    if self.two_point_tracking and self._flow_active_grip:
+                        grip_flow = self._flow_tracker_grip.update(frame)
+                        if grip_flow:
+                            grip_x, grip_y = float(grip_flow[0][0]), float(grip_flow[0][1])
+                    return self._finalize_position(cx, cy, 0, now, 0.6,
+                                                   grip_x=grip_x, grip_y=grip_y)
+            else:
+                self._flow_active = False
+
+        # Fallback 2: HSV color detection (re-acquire if tracker lost target)
+        if not self._tracker_active or self._tracker_fail_count >= self._max_tracker_fails:
+            if not self._tracker_active:
+                logger.warning("Tracker lost target, switching to HSV fallback")
+                self._tracker_active = False
+                self._tracker = None
+                self._roi_initialized = False
             pos = self._detect_via_color(frame, now)
             if pos is not None:
                 sz = 40
@@ -640,9 +690,72 @@ class ObjectTracker:
                 self._locked = False
                 self._tracker_active = False
                 self._tracker = None
+                self._flow_active = False
             return None
 
         return None
+
+    def _detect_npu(self, frame: np.ndarray, now: float) -> Optional[PenPosition]:
+        detections = self._ov_detector.detect(frame)
+        if detections:
+            best = None
+            best_score = -1
+            for (x1, y1, x2, y2, conf) in detections:
+                cx = (x1 + x2) / 2
+                cy = (y1 + y2) / 2
+                area = (x2 - x1) * (y2 - y1)
+                if self._last_good_pos is not None:
+                    dist = math.hypot(cx - self._last_good_pos.x, cy - self._last_good_pos.y)
+                    score = conf * (1.0 / (1.0 + dist / 100.0))
+                else:
+                    score = conf * min(1.0, area / 1000.0)
+                if score > best_score:
+                    best_score = score
+                    best = (cx, cy, area, conf)
+            if best is not None:
+                cx, cy, area, conf = best
+                return self._finalize_position(cx, cy, area, now, conf)
+        self._stable_count = max(0, self._stable_count - 1)
+        if self._stable_count <= 0:
+            self._last_good_pos = None
+            self._locked = False
+        return None
+
+    def _finalize_position(self, cx: float, cy: float, area: float,
+                           now: float, conf: float,
+                           grip_x: Optional[float] = None,
+                           grip_y: Optional[float] = None) -> Optional[PenPosition]:
+        """Apply Kalman + median filtering and temporal stability."""
+        kal_x, kal_y = self._kalman.update(cx, cy)
+        med_x, med_y = self._median.update(kal_x, kal_y)
+
+        # Also filter grip position if provided
+        grip_med_x = grip_med_y = None
+        if grip_x is not None and grip_y is not None:
+            gkx, gky = self._kalman_grip.update(grip_x, grip_y)
+            grip_med_x, grip_med_y = gkx, gky
+
+        self._stable_count += 1
+        if self._stable_count < self.stability_frames:
+            if self._last_good_pos is not None:
+                return PenPosition(
+                    x=self._last_good_pos.x,
+                    y=self._last_good_pos.y,
+                    z=self._last_good_pos.z,
+                    timestamp=now,
+                    confidence=conf * 0.5,
+                    grip_x=self._last_good_pos.grip_x,
+                    grip_y=self._last_good_pos.grip_y,
+                )
+            return None
+
+        self._locked = True
+        self._last_good_pos = PenPosition(
+            x=float(med_x), y=float(med_y), z=float(area),
+            timestamp=now, confidence=conf,
+            grip_x=grip_med_x, grip_y=grip_med_y,
+        )
+        return self._last_good_pos
 
     def _detect_via_color(self, frame: np.ndarray, now: float) -> Optional[PenPosition]:
         blurred = cv2.GaussianBlur(frame, (5, 5), 0)
@@ -714,7 +827,7 @@ class ObjectTracker:
         return score, score
 
     # ------------------------------------------------------------------ #
-    # ROI mouse handling (called from main window)
+    # ROI mouse handling
     # ------------------------------------------------------------------ #
     def on_mouse_press(self, x, y):
         if not self._selecting_roi:
@@ -743,9 +856,14 @@ class ObjectTracker:
             y0 += h
             h = -h
         if w > 10 and h > 10:
-            self.set_roi_from_rect(x0, y0, w, h)
-            if self.on_roi_selected:
-                self.on_roi_selected(self._tracker_roi)
+            if getattr(self, '_selecting_grip', False):
+                self.set_grip_roi_from_rect(x0, y0, w, h)
+                if self.on_roi_selected:
+                    self.on_roi_selected(("grip", self._grip_roi))
+            else:
+                self.set_roi_from_rect(x0, y0, w, h)
+                if self.on_roi_selected:
+                    self.on_roi_selected(("tip", self._tracker_roi))
         else:
             self.cancel_roi_selection()
 
@@ -771,8 +889,12 @@ class ObjectTracker:
         if self._tracker_active and self._tracker_roi is not None:
             x, y, w, h = self._tracker_roi
             cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 255), 2)
-            cv2.putText(frame, "OBJECT TRACKER: %s" % self.algorithm.upper(),
+            cv2.putText(frame, "TRACKER: %s" % self.algorithm.upper(),
                         (x, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+        if self._flow_active:
+            cv2.putText(frame, "OPTICAL FLOW ACTIVE", (10, frame.shape[0] - 80),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
         if self.backend == "npu" and self._ov_detector is not None:
             cv2.putText(frame, "NPU: OpenVINO %s" % self._ov_device,
@@ -785,6 +907,19 @@ class ObjectTracker:
             cv2.circle(frame, (cx, cy), 18, color, 2)
             cv2.putText(frame, "PEN TIP (%.0f%%)" % (pos.confidence * 100),
                         (cx + 20, cy - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+
+            # Draw grip end if two-point tracking
+            if pos.grip_x is not None and pos.grip_y is not None:
+                gx, gy = int(pos.grip_x), int(pos.grip_y)
+                cv2.circle(frame, (gx, gy), 8, (255, 0, 0), -1)
+                cv2.line(frame, (cx, cy), (gx, gy), (255, 0, 0), 2)
+                cv2.putText(frame, "GRIP", (gx + 10, gy - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
+
+                # Face angle line
+                face_angle = math.degrees(math.atan2(-(gy - cy), (gx - cx)))
+                cv2.putText(frame, "Face: %.0f deg" % face_angle,
+                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
 
             pred = self.get_prediction()
             if pred is not None:
@@ -844,7 +979,7 @@ class ObjectTracker:
         if self.backend == "npu":
             if openvino_available() and self._ov_detector is not None and self._ov_detector.available:
                 return "NPU: OpenVINO %s active" % self._ov_device
-            return "NPU: OpenVINO not available - falling back to CPU"
+            return "NPU: OpenVINO not available - using CPU fallback"
         elif self.backend == "gpu":
             if cuda_available():
                 return "GPU: CUDA available"

@@ -15,12 +15,12 @@ An **object-based** computer vision swing tracker for mini-golf pen swings. It t
 
 | File | Purpose |
 |------|---------|
-| `main.py` | PyQt6 GUI — object selection, tracking config, swing stats, shot results, demo/manual shot testers |
+| `main.py` | PyQt6 GUI — object selection, two-point tracking, calibration wizard, swing stats, shot results |
 | `ogs_client.py` | TCP client for OpenGolfSim Developer API (port 3111) |
-| `object_tracker.py` | Object-based tracker (CSRT/KCF/MOSSE) + Kalman + median + HSV fallback |
-| `swing_detector.py` | Swing start/impact/end detection (mini-golf tuned) |
-| `physics_mapper.py` | Maps swing metrics to OpenGolfSim shot parameters |
-| `config.yaml` | Configuration (tracker algo, backend, HSV fallback, physics) |
+| `object_tracker.py` | Object-based tracker (CSRT/KCF/MOSSE) + optical flow fallback + Kalman + median |
+| `swing_detector.py` | Swing detection with face angle from two-point tracking |
+| `physics_mapper.py` | Maps swing metrics + face angle to OpenGolfSim shot parameters |
+| `config.yaml` | Configuration (tracker algo, backend, HSV fallback, physics, calibration) |
 | `requirements.txt` | Python dependencies |
 | `README.md` | Setup & usage instructions |
 
@@ -61,6 +61,36 @@ Click on the pen tip in the video feed to calibrate the HSV fallback color. The 
 | **CPU** | OpenCV legacy trackers (CSRT/KCF/MOSSE) — always available |
 | **GPU (CUDA)** | OpenCV CUDA trackers — only if OpenCV built with CUDA |
 | **NPU (OpenVINO)** | Intel NPU inference via OpenVINO — requires `pip install openvino` + an IR model (.xml + .bin) |
+
+## Tracking Accuracy Improvements
+
+### Optical Flow Fallback
+When the object tracker briefly loses the pen (occlusion, fast motion), Lucas-Kanade optical flow bridges the gap for several frames instead of immediately falling back to HSV color detection. This prevents tracking drops during the swing.
+
+### Two-Point Tracking (Face Angle)
+Select both the pen **tip** and **grip end** as separate ROIs. The tracker follows both points, enabling real face angle measurement at impact:
+
+| Without two-point | With two-point |
+|-------------------|----------------|
+| Spin axis guessed from swing path | Spin axis from actual pen face angle |
+| Less accurate shot shape | Draw/fade based on real face angle |
+
+To enable: check **Two-point tracking**, then select TIP ROI, then select GRIP END ROI.
+
+### Auto-Calibration Wizard
+The pixels-to-mph conversion factor is environment-specific (camera distance, lens, lighting). The calibration wizard walks you through:
+
+1. **Measure swing speed** — make a normal pen swing while watching the px/s readout
+2. **Enter known club speed** — estimate your actual swing speed (gentle putt: 15-25 mph, normal chip: 25-40 mph, full swing: 40-60 mph)
+3. **Applies calibration factor** — corrects all future ball speed estimates
+
+Click **Calibration Wizard** in the Object Tracker Configuration panel.
+
+### Kalman + Median Filtering
+- **Kalman filter** predicts pen position between frames, reducing jitter
+- **Median filter** rejects single-frame outlier spikes
+- **Position locking** rejects detections outside a radius of the last good position
+- **Jump rejection** ignores teleport-like single-frame movements
 
 ## Intel NPU (OpenVINO) Setup
 
