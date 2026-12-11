@@ -1,9 +1,10 @@
 """OpenGolfSim Pen Swing Tracker - Main Application.
 
-Webcam + computer vision pen swing tracker that sends shot data to OpenGolfSim
+Object-based computer vision pen swing tracker that sends shot data to OpenGolfSim
 via the Developer API (TCP port 3111).
 
-Click on the camera feed to auto-calibrate the pen color.
+Click and drag on the camera feed to select the pen as a tracking object.
+The tracker (CSRT/KCF/MOSSE) follows it across frames with Kalman + median filtering.
 """
 
 import sys
@@ -16,14 +17,13 @@ import numpy as np
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QCheckBox, QGroupBox, QGridLayout,
-    QStatusBar, QMessageBox, QDoubleSpinBox, QScrollArea, QFrame, QSpinBox,
-    QSlider
+    QStatusBar, QMessageBox, QDoubleSpinBox, QScrollArea, QFrame, QSpinBox
 )
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QImage, QPixmap, QColor, QPainter, QPen, QBrush
 
 from ogs_client import OpenGolfSimClient
-from pen_tracker import PenTracker, KalmanFilter2D
+from object_tracker import ObjectTracker, cuda_available
 from swing_detector import SwingDetector
 from physics_mapper import PhysicsMapper
 
@@ -35,10 +35,13 @@ logger = logging.getLogger("golftrack")
 
 
 class VideoWidget(QWidget):
-    """Custom widget that displays the camera frame and emits click coordinates
-    mapped back to the original frame resolution."""
+    """Custom widget that displays the camera frame, emits click coordinates
+    mapped back to the original frame resolution, and supports click-drag ROI selection."""
 
-    clicked = pyqtSignal(int, int)   # frame x, y
+    clicked = pyqtSignal(int, int)       # frame x, y
+    roi_started = pyqtSignal(int, int)   # frame x, y (drag start)
+    roi_updated = pyqtSignal(int, int)   # frame x, y (drag current)
+    roi_finished = pyqtSignal(int, int)  # frame x, y (drag end)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -47,6 +50,8 @@ class VideoWidget(QWidget):
         self._frame_size = (640, 480)
         self._crosshair = None
         self._calibrated_color = None
+        self._roi_rect = None           # (wx, wy, ww, wh) widget coords
+        self._roi_selecting = False
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setMouseTracking(True)
 
@@ -63,13 +68,42 @@ class VideoWidget(QWidget):
         self._calibrated_color = color
         self.update()
 
+    def set_roi(self, rect):
+        """rect: (wx, wy, ww, wh) widget coords or None"""
+        self._roi_rect = rect
+        self.update()
+
     def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton and not self._pixmap.isNull():
+        if ev.button() == Qt.MouseButton.LeftButton:
             wx, wy = ev.position().x(), ev.position().y()
-            fx, fy = self._widget_to_frame(wx, wy)
-            if fx is not None:
-                self.clicked.emit(fx, fy)
+            if not self._pixmap.isNull():
+                fx, fy = self._widget_to_frame(wx, wy)
+                if fx is not None:
+                    self.clicked.emit(fx, fy)
+            if self._roi_selecting:
+                self._roi_start = (wx, wy)
+                self.roi_started.emit(wx, wy)
         super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        wx, wy = ev.position().x(), ev.position().y()
+        if self._roi_selecting and self._roi_start is not None:
+            x0, y0 = self._roi_start
+            w = wx - x0
+            h = wy - y0
+            self._roi_rect = (x0, y0, w, h)
+            self.roi_updated.emit(wx, wy)
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self._roi_selecting and self._roi_start is not None:
+            x0, y0 = self._roi_start
+            wx, wy = ev.position().x(), ev.position().y()
+            w = wx - x0
+            h = wy - y0
+            self._roi_rect = (x0, y0, w, h)
+            self.roi_finished.emit(wx, wy)
+        super().mouseReleaseEvent(ev)
 
     def _widget_to_frame(self, wx, wy):
         if self._pixmap.isNull():
@@ -105,6 +139,15 @@ class VideoWidget(QWidget):
 
         painter.drawPixmap(ox, oy, sw, sh, self._pixmap)
 
+        # ROI selection rectangle (widget coords)
+        if self._roi_selecting and self._roi_rect is not None:
+            rx, ry, rw, rh = self._roi_rect
+            pen = QPen(QColor(0, 255, 255), 2, Qt.PenStyle.SolidLine)
+            painter.setPen(pen)
+            painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            painter.drawRect(int(rx), int(ry), int(rw), int(rh))
+
+        # Crosshair at calibrated click point
         if self._crosshair is not None:
             cx, cy = self._crosshair
             pen = QPen(QColor(0, 255, 255), 2)
@@ -113,6 +156,7 @@ class VideoWidget(QWidget):
             painter.drawLine(int(cx), int(cy - 14), int(cx), int(cy + 14))
             painter.drawEllipse(int(cx - 6), int(cy - 6), 12, 12)
 
+        # Calibration target in center (always visible when no crosshair)
         if self._crosshair is None:
             cx, cy = self.width() // 2, self.height() // 2
             pen = QPen(QColor(0, 255, 255, 180), 1, Qt.PenStyle.DashLine)
@@ -121,6 +165,7 @@ class VideoWidget(QWidget):
             painter.drawLine(cx - 12, cy, cx + 12, cy)
             painter.drawLine(cx, cy - 12, cy, cy + 12)
 
+        # Border color when calibrated
         if self._calibrated_color is not None:
             pen = QPen(self._calibrated_color, 3)
             painter.setPen(pen)
@@ -136,6 +181,7 @@ class Bridge(QObject):
     connected_changed = pyqtSignal(bool)
     error = pyqtSignal(str)
     calibrated = pyqtSignal(tuple, tuple)
+    roi_selected = pyqtSignal(tuple)
 
 
 class SwingTrackerApp(QMainWindow):
@@ -157,27 +203,31 @@ class SwingTrackerApp(QMainWindow):
         self.ogs.on_player_update = self._on_player_update
         self.ogs.on_shot_result = self._on_shot_result
 
-        # Pen tracker
+        # Object tracker (replaces HSV-only PenTracker)
         cam_cfg = self.config.get("camera", {})
-        track_cfg = self.config.get("pen_tracking", {})
-        self.tracker = PenTracker(
+        track_cfg = self.config.get("object_tracking", {})
+        self.tracker = ObjectTracker(
             camera_id=cam_cfg.get("device_id", 0),
             width=cam_cfg.get("width", 1280),
             height=cam_cfg.get("height", 720),
             fps=cam_cfg.get("fps", 60),
-            hsv_lower=tuple(track_cfg.get("color_hsv_lower", [40, 100, 100])),
-            hsv_upper=tuple(track_cfg.get("color_hsv_upper", [80, 255, 255])),
-            min_contour_area=track_cfg.get("min_contour_area", 30),
+            algorithm=track_cfg.get("algorithm", "csrt"),
+            backend=track_cfg.get("backend", "cpu"),
+            min_contour_area=track_cfg.get("min_contour_area", 50),
             max_contour_area=track_cfg.get("max_contour_area", 8000),
-            use_mediapipe=track_cfg.get("method", "color") == "mediapipe",
-            smooth_frames=track_cfg.get("smooth_frames", 3),
-            stability_frames=track_cfg.get("stability_frames", 2),
-            min_aspect_ratio=track_cfg.get("min_aspect_ratio", 0.2),
-            max_aspect_ratio=track_cfg.get("max_aspect_ratio", 5.0),
-            min_solidity=track_cfg.get("min_solidity", 0.3),
+            smooth_frames=track_cfg.get("smooth_frames", 5),
+            stability_frames=track_cfg.get("stability_frames", 3),
+            lock_window_px=track_cfg.get("lock_window_px", 120.0),
+            jump_reject_px=track_cfg.get("jump_reject_px", 60.0),
+            kalman_process_noise=track_cfg.get("kalman_process_noise", 2.0),
+            kalman_measurement_noise=track_cfg.get("kalman_measurement_noise", 8.0),
+            median_window=track_cfg.get("median_window", 5),
+            hsv_lower=tuple(track_cfg.get("hsv_lower", [40, 100, 100])),
+            hsv_upper=tuple(track_cfg.get("hsv_upper", [80, 255, 255])),
         )
         self.tracker.on_frame = self._on_tracker_frame
         self.tracker.on_position = self._on_tracker_position
+        self.tracker.on_roi_selected = self._on_roi_selected
 
         # Swing detector
         swing_cfg = self.config.get("swing_detection", {})
@@ -244,7 +294,7 @@ class SwingTrackerApp(QMainWindow):
     # ------------------------------------------------------------------ #
     def _build_ui(self):
         self.setWindowTitle("OpenGolfSim Pen Swing Tracker")
-        self.resize(1300, 900)
+        self.resize(1350, 950)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -263,21 +313,30 @@ class SwingTrackerApp(QMainWindow):
         left.setSpacing(10)
         left.setContentsMargins(6, 6, 6, 6)
 
-        # Video widget (clickable)
+        # Video widget (clickable + drag ROI)
         self.video = VideoWidget()
         self.video.setMinimumSize(480, 360)
         self.video.setStyleSheet("background-color: #111; border: 2px solid #444;")
         self.video.clicked.connect(self._on_video_clicked)
+        self.video.roi_started.connect(self._on_roi_started)
+        self.video.roi_updated.connect(self._on_roi_updated)
+        self.video.roi_finished.connect(self._on_roi_finished)
         left.addWidget(self.video)
 
         # Calibration hint
-        self.lbl_hint = QLabel("Click on the pen tip in the camera view to auto-calibrate color")
+        self.lbl_hint = QLabel("Click and drag on the pen to select it as a tracking object")
         self.lbl_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_hint.setStyleSheet("color: #aaa; font-style: italic; padding: 6px;")
         left.addWidget(self.lbl_hint)
 
+        # Backend / algorithm info
+        self.lbl_backend = QLabel("Backend: CPU")
+        self.lbl_backend.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_backend.setStyleSheet("color: #0ff; font-weight: bold; padding: 4px;")
+        left.addWidget(self.lbl_backend)
+
         # Calibrated HSV readout + confidence
-        cal_grp = QGroupBox("Calibrated HSV (auto-saved to config.yaml)")
+        cal_grp = QGroupBox("Calibrated HSV (fallback re-acquisition)")
         cgl = QGridLayout(cal_grp)
         cgl.setSpacing(6)
         self.lbl_hsv_h = QLabel("H: --")
@@ -300,79 +359,99 @@ class SwingTrackerApp(QMainWindow):
         self.chk_show_trail = QCheckBox("Show pen trail")
         self.chk_show_trail.setChecked(True)
         vgl.addWidget(self.chk_show_trail, 0, 0, 1, 2)
-        self.chk_show_mask = QCheckBox("Show HSV mask (debug)")
+        self.chk_show_mask = QCheckBox("Show HSV fallback mask (debug)")
         self.chk_show_mask.stateChanged.connect(self._toggle_mask)
         vgl.addWidget(self.chk_show_mask, 1, 0, 1, 2)
         left.addWidget(view_grp)
 
-        # Detection tuning (new - stops false positives)
-        det_grp = QGroupBox("Detection Tuning (stops false positives)")
+        # Object tracking config
+        det_grp = QGroupBox("Object Tracker Configuration")
         dgl = QGridLayout(det_grp)
         dgl.setSpacing(6)
 
-        dgl.addWidget(QLabel("Min area:"), 0, 0)
+        dgl.addWidget(QLabel("Algorithm:"), 0, 0)
+        self.cbo_algo = QComboBox()
+        self.cbo_algo.addItems(["CSRT (most accurate)", "KCF (faster)", "MOSSE (fastest)"])
+        self.cbo_algo.currentTextChanged.connect(self._change_algorithm)
+        dgl.addWidget(self.cbo_algo, 0, 1, 1, 3)
+
+        dgl.addWidget(QLabel("Backend:"), 1, 0)
+        self.cbo_backend = QComboBox()
+        backends = ["CPU"]
+        if cuda_available():
+            backends.append("GPU (CUDA)")
+        backends.append("NPU (info only)")
+        self.cbo_backend.addItems(backends)
+        self.cbo_backend.currentTextChanged.connect(self._change_backend)
+        dgl.addWidget(self.cbo_backend, 1, 1, 1, 3)
+
+        dgl.addWidget(QLabel("Min area:"), 2, 0)
         self.spn_min_area = QSpinBox()
         self.spn_min_area.setRange(5, 5000)
         self.spn_min_area.setValue(self.tracker.min_contour_area)
         self.spn_min_area.valueChanged.connect(lambda v: self._set_tracker("min_contour_area", v))
-        dgl.addWidget(self.spn_min_area, 0, 1)
+        dgl.addWidget(self.spn_min_area, 2, 1)
 
-        dgl.addWidget(QLabel("Max area:"), 0, 2)
+        dgl.addWidget(QLabel("Max area:"), 2, 2)
         self.spn_max_area = QSpinBox()
         self.spn_max_area.setRange(100, 50000)
         self.spn_max_area.setValue(self.tracker.max_contour_area)
         self.spn_max_area.valueChanged.connect(lambda v: self._set_tracker("max_contour_area", v))
-        dgl.addWidget(self.spn_max_area, 0, 3)
+        dgl.addWidget(self.spn_max_area, 2, 3)
 
-        dgl.addWidget(QLabel("Stability (frames):"), 1, 0)
+        dgl.addWidget(QLabel("Stability (frames):"), 3, 0)
         self.spn_stability = QSpinBox()
         self.spn_stability.setRange(1, 10)
         self.spn_stability.setValue(self.tracker.stability_frames)
         self.spn_stability.valueChanged.connect(lambda v: self._set_tracker("stability_frames", v))
-        dgl.addWidget(self.spn_stability, 1, 1)
+        dgl.addWidget(self.spn_stability, 3, 1)
 
-        dgl.addWidget(QLabel("Smooth (frames):"), 1, 2)
+        dgl.addWidget(QLabel("Smooth (frames):"), 3, 2)
         self.spn_smooth = QSpinBox()
         self.spn_smooth.setRange(1, 10)
         self.spn_smooth.setValue(self.tracker.smooth_frames)
         self.spn_smooth.valueChanged.connect(lambda v: self._set_tracker("smooth_frames", v))
-        dgl.addWidget(self.spn_smooth, 1, 3)
+        dgl.addWidget(self.spn_smooth, 3, 3)
 
-        dgl.addWidget(QLabel("Lock window (px):"), 2, 0)
+        dgl.addWidget(QLabel("Lock window (px):"), 4, 0)
         self.spn_lock = QDoubleSpinBox()
         self.spn_lock.setRange(20, 500)
         self.spn_lock.setValue(self.tracker.lock_window_px)
         self.spn_lock.setDecimals(0)
         self.spn_lock.valueChanged.connect(lambda v: self._set_tracker("lock_window_px", v))
-        dgl.addWidget(self.spn_lock, 2, 1)
+        dgl.addWidget(self.spn_lock, 4, 1)
 
-        dgl.addWidget(QLabel("Jump reject (px):"), 2, 2)
+        dgl.addWidget(QLabel("Jump reject (px):"), 4, 2)
         self.spn_jump = QDoubleSpinBox()
         self.spn_jump.setRange(10, 300)
         self.spn_jump.setValue(self.tracker.jump_reject_px)
         self.spn_jump.setDecimals(0)
         self.spn_jump.valueChanged.connect(lambda v: self._set_tracker("jump_reject_px", v))
-        dgl.addWidget(self.spn_jump, 2, 3)
+        dgl.addWidget(self.spn_jump, 4, 3)
 
-        dgl.addWidget(QLabel("Kalman proc noise:"), 3, 0)
+        dgl.addWidget(QLabel("Kalman proc noise:"), 5, 0)
         self.spn_kalman_q = QDoubleSpinBox()
         self.spn_kalman_q.setRange(0.1, 20.0)
         self.spn_kalman_q.setValue(self.tracker.kalman_process_noise)
         self.spn_kalman_q.setDecimals(1)
         self.spn_kalman_q.valueChanged.connect(lambda v: self._set_tracker("kalman_process_noise", v))
-        dgl.addWidget(self.spn_kalman_q, 3, 1)
+        dgl.addWidget(self.spn_kalman_q, 5, 1)
 
-        dgl.addWidget(QLabel("Kalman meas noise:"), 3, 2)
+        dgl.addWidget(QLabel("Kalman meas noise:"), 5, 2)
         self.spn_kalman_r = QDoubleSpinBox()
         self.spn_kalman_r.setRange(1.0, 50.0)
         self.spn_kalman_r.setValue(self.tracker.kalman_measurement_noise)
         self.spn_kalman_r.setDecimals(0)
         self.spn_kalman_r.valueChanged.connect(lambda v: self._set_tracker("kalman_measurement_noise", v))
-        dgl.addWidget(self.spn_kalman_r, 3, 3)
+        dgl.addWidget(self.spn_kalman_r, 5, 3)
+
+        self.btn_select_obj = QPushButton("Select Object (drag on pen)")
+        self.btn_select_obj.clicked.connect(self._start_roi_selection)
+        dgl.addWidget(self.btn_select_obj, 6, 0, 1, 2)
 
         self.btn_reset_tracker = QPushButton("Reset Tracker")
         self.btn_reset_tracker.clicked.connect(self._reset_tracker)
-        dgl.addWidget(self.btn_reset_tracker, 4, 0, 1, 4)
+        dgl.addWidget(self.btn_reset_tracker, 6, 2, 1, 2)
 
         left.addWidget(det_grp)
 
@@ -391,7 +470,7 @@ class SwingTrackerApp(QMainWindow):
         self.btn_start_camera.clicked.connect(self._toggle_camera)
         cgrid.addWidget(self.btn_start_camera, 1, 0)
 
-        self.btn_calibrate = QPushButton("Calibrate Color (click cam first)")
+        self.btn_calibrate = QPushButton("Calibrate Color (fallback)")
         self.btn_calibrate.clicked.connect(self._calibrate_color)
         cgrid.addWidget(self.btn_calibrate, 1, 1)
 
@@ -401,7 +480,7 @@ class SwingTrackerApp(QMainWindow):
 
         cgrid.addWidget(QLabel("Tracking method:"), 3, 0)
         self.cbo_method = QComboBox()
-        self.cbo_method.addItems(["Color (HSV)", "MediaPipe Hand"])
+        self.cbo_method.addItems(["Object (CSRT/KCF)", "Color (HSV)", "MediaPipe Hand"])
         self.cbo_method.currentTextChanged.connect(self._change_method)
         cgrid.addWidget(self.cbo_method, 3, 1)
 
@@ -478,7 +557,7 @@ class SwingTrackerApp(QMainWindow):
         # Status bar
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("Ready")
+        self.status.showMessage("Ready - select the pen as an object to begin tracking")
 
         # Bridge signals
         self.bridge.frame_ready.connect(self._update_video)
@@ -488,6 +567,7 @@ class SwingTrackerApp(QMainWindow):
         self.bridge.connected_changed.connect(self._on_ogs_connected_ui)
         self.bridge.error.connect(self._on_error_ui)
         self.bridge.calibrated.connect(self._on_calibrated_ui)
+        self.bridge.roi_selected.connect(self._on_roi_selected_ui)
 
     def _make_spin(self, grid, label, default, vmin, vmax, row, col):
         grid.addWidget(QLabel(label), row, col * 2)
@@ -503,30 +583,8 @@ class SwingTrackerApp(QMainWindow):
 
     def _set_tracker(self, attr, value):
         setattr(self.tracker, attr, value)
-        self.config.setdefault("pen_tracking", {})[attr] = value
+        self.config.setdefault("object_tracking", {})[attr] = value
         self._save_config()
-        # Recreate Kalman filter if its params changed
-        if attr in ("kalman_process_noise", "kalman_measurement_noise"):
-            self.tracker._kalman = KalmanFilter2D(
-                dt=1.0 / self.tracker.fps,
-                process_noise=self.tracker.kalman_process_noise,
-                measurement_noise=self.tracker.kalman_measurement_noise,
-            )
-
-    def _reset_tracker(self):
-        """Reset Kalman filter and tracking state."""
-        self.tracker._kalman = KalmanFilter2D(
-            dt=1.0 / self.tracker.fps,
-            process_noise=self.tracker.kalman_process_noise,
-            measurement_noise=self.tracker.kalman_measurement_noise,
-        )
-        self.tracker._median.reset()
-        self.tracker._ema_x = None
-        self.tracker._ema_y = None
-        self.tracker._stable_count = 0
-        self.tracker._last_good_pos = None
-        self.tracker._locked = False
-        self.status.showMessage("Tracker reset - click pen tip to re-lock")
 
     # ------------------------------------------------------------------ #
     # OGS connection
@@ -600,13 +658,14 @@ class SwingTrackerApp(QMainWindow):
             self.video.set_frame(QPixmap(), 0, 0)
             self._current_frame = None
             self.video.set_crosshair(None)
+            self.video.set_roi(None)
             self.status.showMessage("Camera stopped")
         else:
             if self.tracker.start():
                 self._capture_timer.start(max(1, int(1000 / self.tracker.fps)))
                 self.btn_start_camera.setChecked(True)
                 self.btn_start_camera.setText("Stop Camera")
-                self.status.showMessage("Camera started - click the pen tip to calibrate")
+                self.status.showMessage("Camera started - drag on the pen to select it")
             else:
                 QMessageBox.warning(self, "Camera Error",
                                     "Could not start webcam. Check that no other app "
@@ -637,7 +696,7 @@ class SwingTrackerApp(QMainWindow):
         display = frame.copy()
         if self.chk_show_mask.isChecked() and self.tracker.latest_mask is not None:
             display = self.tracker.draw_debug_mask(display)
-        elif self.chk_show_trail.isChecked():
+        else:
             display = self.tracker.draw_position(display, pos)
 
         rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
@@ -647,11 +706,31 @@ class SwingTrackerApp(QMainWindow):
         pix = QPixmap.fromImage(qt_img)
         self.video.set_frame(pix, w, h)
 
+        # Update ROI widget rect if tracker has one
+        if self.tracker._tracker_roi is not None:
+            x, y, wd, ht = self.tracker._tracker_roi
+            fw, fh = self._current_frame.shape[1], self._current_frame.shape[0]
+            # Map frame ROI to widget coords
+            pw = self.video.width()
+            ph = self.video.height()
+            if not self.video._pixmap.isNull():
+                ppw, pph = self.video._pixmap.width(), self.video._pixmap.height()
+                scale = min(pw / ppw, ph / pph)
+                sw = int(ppw * scale)
+                sh = int(pph * scale)
+                ox = (pw - sw) // 2
+                oy = (ph - sh) // 2
+                wx = int(ox + x * scale)
+                wy = int(oy + y * scale)
+                ww = int(wd * scale)
+                wh = int(ht * scale)
+                self.video.set_roi((wx, wy, ww, wh))
+
     def _toggle_mask(self):
         pass
 
     # ------------------------------------------------------------------ #
-    # Click-to-calibrate
+    # Click-to-calibrate (HSV fallback calibration)
     # ------------------------------------------------------------------ #
     def _on_video_clicked(self, fx: int, fy: int):
         if self._current_frame is None:
@@ -677,8 +756,8 @@ class SwingTrackerApp(QMainWindow):
         self.tracker.hsv_lower = np.array(hsv_lower, dtype=np.uint8)
         self.tracker.hsv_upper = np.array(hsv_upper, dtype=np.uint8)
 
-        self.config.setdefault("pen_tracking", {})["color_hsv_lower"] = list(hsv_lower)
-        self.config["pen_tracking"]["color_hsv_upper"] = list(hsv_upper)
+        self.config.setdefault("object_tracking", {})["hsv_lower"] = list(hsv_lower)
+        self.config["object_tracking"]["hsv_upper"] = list(hsv_upper)
         self._save_config()
 
         self.lbl_hsv_h.setText("H: %d" % h)
@@ -718,18 +797,121 @@ class SwingTrackerApp(QMainWindow):
 
     def _calibrate_color(self):
         QMessageBox.information(
-            self, "Auto-Calibrate Color",
+            self, "Calibrate HSV Fallback",
             "1. Start the camera\n"
             "2. Hold your colored pen tip in the camera view\n"
             "3. Click directly on the pen tip in the video feed\n"
-            "The HSV color range is auto-detected and saved to config.yaml\n"
+            "This sets the HSV fallback color used to re-acquire the pen\n"
+            "if the object tracker loses it.\n"
             "Tip: Use a bright green or orange pen cap for best results."
         )
 
+    # ------------------------------------------------------------------ #
+    # ROI selection (object tracking)
+    # ------------------------------------------------------------------ #
+    def _start_roi_selection(self):
+        if not self.tracker._running:
+            QMessageBox.warning(self, "Camera Not Running", "Start the camera first.")
+            return
+        self.tracker.start_roi_selection()
+        self.video._roi_selecting = True
+        self.video.set_roi(None)
+        self.status.showMessage("Click and drag on the pen to select it as a tracking object")
+
+    def _on_roi_started(self, wx, wy):
+        pass
+
+    def _on_roi_updated(self, wx, wy):
+        pass
+
+    def _on_roi_finished(self, wx, wy):
+        # Convert widget release coords back to frame coords
+        if self.tracker._roi_rect is None:
+            return
+        rx, ry, rw, rh = self.tracker._roi_rect
+        # Normalize
+        if rw < 0:
+            rx += rw
+            rw = -rw
+        if rh < 0:
+            ry += rh
+            rh = -rh
+        if rw > 10 and rh > 10:
+            # Map widget ROI to frame coords
+            pw = self.video.width()
+            ph = self.video.height()
+            if not self.video._pixmap.isNull():
+                ppw, pph = self.video._pixmap.width(), self.video._pixmap.height()
+                scale = min(pw / ppw, ph / pph)
+                sw = int(ppw * scale)
+                sh = int(pph * scale)
+                ox = (pw - sw) // 2
+                oy = (ph - sh) // 2
+                fx = max(0, int((rx - ox) / scale))
+                fy = max(0, int((ry - oy) / scale))
+                fw = max(10, int(rw / scale))
+                fh = max(10, int(rh / scale))
+                frame_h, frame_w = self._current_frame.shape[:2]
+                fx = min(fx, frame_w - fw)
+                fy = min(fy, frame_h - fh)
+                self.tracker.set_roi_from_rect(fx, fy, fw, fh)
+                self.status.showMessage(
+                    "Object selected at frame(%d,%d,%d,%d) - tracker active" % (fx, fy, fw, fh)
+                )
+
+    def _on_roi_selected(self, roi):
+        self.bridge.roi_selected.emit(roi)
+
+    def _on_roi_selected_ui(self, roi):
+        pass
+
+    def _change_algorithm(self, text):
+        if text.startswith("CSRT"):
+            algo = "csrt"
+        elif text.startswith("KCF"):
+            algo = "kcf"
+        else:
+            algo = "mosse"
+        self.tracker.algorithm = algo
+        self.config.setdefault("object_tracking", {})["algorithm"] = algo
+        self._save_config()
+        self.status.showMessage("Tracker algorithm: %s" % algo.upper())
+
+    def _change_backend(self, text):
+        if text.startswith("CPU"):
+            backend = "cpu"
+        elif text.startswith("GPU"):
+            backend = "gpu"
+        else:
+            backend = "npu"
+        self.tracker.backend = backend
+        self.config.setdefault("object_tracking", {})["backend"] = backend
+        self._save_config()
+        self.lbl_backend.setText("Backend: %s" % self.tracker.backend_info)
+        self.status.showMessage("Backend: %s" % self.tracker.backend_info)
+
     def _change_method(self, text):
+        # Object tracker is always active; this mainly toggles HSV fallback vs MediaPipe
         use_mp = text.startswith("MediaPipe")
         self.tracker.use_mediapipe = use_mp
         self.status.showMessage("Tracking method: %s" % text)
+
+    def _reset_tracker(self):
+        self.tracker._kalman = KalmanFilter2D(
+            dt=1.0 / self.tracker.fps,
+            process_noise=self.tracker.kalman_process_noise,
+            measurement_noise=self.tracker.kalman_measurement_noise,
+        )
+        self.tracker._median.reset()
+        self.tracker._ema_x = None
+        self.tracker._ema_y = None
+        self.tracker._stable_count = 0
+        self.tracker._last_good_pos = None
+        self.tracker._locked = False
+        self.tracker._tracker_active = False
+        self.tracker._tracker = None
+        self.video.set_roi(None)
+        self.status.showMessage("Tracker reset - select the pen again")
 
     # ------------------------------------------------------------------ #
     # Swing handling

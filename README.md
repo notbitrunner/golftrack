@@ -1,25 +1,26 @@
 # OpenGolfSim Pen Swing Tracker
 
-A webcam + computer vision swing tracker for mini-golf pen swings. It detects your pen swing through your camera, converts the motion into golf shot data, and sends it to [OpenGolfSim](https://help.opengolfsim.com/) via the Developer API (TCP port 3111).
+An **object-based** computer vision swing tracker for mini-golf pen swings. It tracks your pen as a physical object through your camera using OpenCV tracking algorithms (CSRT/KCF/MOSSE), converts the motion into golf shot data, and sends it to [OpenGolfSim](https://help.opengolfsim.com/) via the Developer API (TCP port 3111).
 
 ## How it works
 
-1. **Camera tracks the pen** — HSV color detection finds a colored pen tip (or MediaPipe tracks your index finger as a proxy).
-2. **Click to auto-calibrate** — Click directly on the pen tip in the camera feed; the app samples the color, computes HSV ranges, applies them instantly, and saves to `config.yaml`.
-3. **Swing detection** — Speed thresholds detect swing start, impact (peak speed), and follow-through. Tuned for small mini-golf pen swings.
-4. **Physics mapping** — Peak swing speed → club speed → ball speed; swing plane → launch angle; swing path → horizontal launch & spin axis.
-5. **OpenGolfSim integration** — Shot data is sent over TCP to OpenGolfSim Desktop, which simulates the shot and returns carry/total/lateral results.
+1. **Select the pen as an object** — Start the camera, then click **Select Object** and drag a box around your pen tip in the video feed. The tracker locks onto it.
+2. **Object tracking** — CSRT (most accurate), KCF (faster), or MOSSE (fastest) follows the pen across frames with Kalman filtering + median outlier rejection + position locking.
+3. **Fallback re-acquisition** — If the tracker loses the pen, HSV color detection re-acquires it and re-initializes the object tracker automatically.
+4. **Swing detection** — Speed thresholds detect swing start, impact (peak speed), and follow-through.
+5. **Physics mapping** — Peak swing speed → club speed → ball speed; swing plane → launch angle; swing path → horizontal launch & spin axis.
+6. **OpenGolfSim integration** — Shot data is sent over TCP to OpenGolfSim Desktop, which simulates the shot and returns carry/total/lateral results.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `main.py` | PyQt6 GUI — video feed, click-to-calibrate, controls, shot stats, manual/demo shot testers |
+| `main.py` | PyQt6 GUI — object selection, tracking config, swing stats, shot results, demo/manual shot testers |
 | `ogs_client.py` | TCP client for OpenGolfSim Developer API (port 3111) |
-| `pen_tracker.py` | Webcam capture + pen/finger tracking (OpenCV + MediaPipe) |
+| `object_tracker.py` | Object-based tracker (CSRT/KCF/MOSSE) + Kalman + median + HSV fallback |
 | `swing_detector.py` | Swing start/impact/end detection (mini-golf tuned) |
 | `physics_mapper.py` | Maps swing metrics to OpenGolfSim shot parameters |
-| `config.yaml` | Configuration (auto-updated with calibrated HSV values) |
+| `config.yaml` | Configuration (tracker algo, backend, HSV fallback, physics) |
 | `requirements.txt` | Python dependencies |
 | `README.md` | Setup & usage instructions |
 
@@ -39,14 +40,35 @@ python main.py
 
 ## Using the tracker
 
-### With a webcam (recommended)
+### Object tracking (recommended)
 
 1. Click **Start Camera**.
-2. Hold a bright colored pen (neon green or orange cap works best) in the camera view.
-3. **Click directly on the pen tip** in the video feed to auto-calibrate the color. A yellow crosshair marks the click point and the border turns your pen's color. HSV values are saved to `config.yaml`.
-4. Toggle **Show HSV mask (debug)** to see what the tracker is detecting (red = detected area).
-5. Make a mini-golf pen swing. The tracker detects it and sends the shot to OpenGolfSim.
-6. View results in the **Shot Result** panel (carry, total, lateral, height).
+2. Hold your pen in the camera view.
+3. Click **Select Object (drag on pen)** — your cursor becomes a crosshair.
+4. **Click and drag a box around the pen tip** in the video feed. A yellow box marks the selection.
+5. The tracker locks on and shows `LOCKED` with a yellow prediction zone around the pen.
+6. Make a mini-golf pen swing — the tracker detects it and sends the shot to OpenGolfSim.
+7. View results in the **Shot Result** panel (carry, total, lateral, height).
+
+### Without selecting an object (HSV fallback)
+
+Click on the pen tip in the video feed to calibrate the HSV fallback color. The tracker uses color detection to find the pen without an explicit object selection.
+
+### Backend selection
+
+| Backend | Description |
+|---------|-------------|
+| **CPU** | OpenCV legacy trackers — always available, works on any machine |
+| **GPU (CUDA)** | OpenCV CUDA trackers — only if OpenCV was built with CUDA support |
+| **NPU (info only)** | Vendor-specific SDK required (OpenVINO for Intel, TensorRT for NVIDIA). Falls back to CPU |
+
+### Algorithm selection
+
+| Algorithm | Best for |
+|-----------|----------|
+| **CSRT** | Best accuracy, handles scale/rotation changes well |
+| **KCF** | Faster, good for smooth motion |
+| **MOSSE** | Fastest, lowest CPU usage |
 
 ### Without a webcam (demo mode)
 
@@ -58,17 +80,28 @@ Click **Demo Shot (test OGS connection)** to send a test shot to OpenGolfSim and
 |---------|-------------|
 | Connect to OpenGolfSim | TCP connect to port 3111 |
 | Start Camera | Open webcam |
-| Click on video feed | Auto-calibrate pen color at click point |
-| Show HSV mask | Debug view: red = detected pen color |
+| Select Object | Enable click-drag ROI selection on the video feed |
+| Click on video feed | Calibrate HSV fallback color at click point |
+| Show HSV fallback mask | Debug view: red = detected fallback color |
 | Auto-send shots | Automatically send detected swings to OGS |
-| Demo Shot | Send a test shot (60 mph, 15° launch) without camera |
+| Demo Shot | Send a test shot without camera |
 | Manual Shot Tester | Send custom shot values |
 
-## Calibration
+## Configuration (`config.yaml`)
 
-- **Color tracking**: Click on your pen tip in the camera view. The app samples a 5×5 pixel neighborhood, converts to HSV, sets ranges (±35 Hue, ±80 Sat/Val), and saves to `config.yaml`.
-- **MediaPipe mode**: Switch the dropdown to "MediaPipe Hand" — your index finger tip is tracked as the pen (no colored object needed).
-- If detection is poor, adjust `pen_tracking.color_hsv_lower` / `color_hsv_upper` in `config.yaml` manually, or re-click to recalibrate.
+Key sections:
+
+```yaml
+object_tracking:
+  algorithm: "csrt"        # csrt / kcf / mosse
+  backend: "cpu"           # cpu / gpu / npu
+  lock_window_px: 120      # Position lock radius
+  jump_reject_px: 60       # Max single-frame jump (rejects teleport noise)
+  kalman_process_noise: 2.0   # Higher = more responsive
+  kalman_measurement_noise: 8.0 # Higher = smoother
+  hsv_lower: [40, 100, 100]   # Fallback color calibration
+  hsv_upper: [80, 255, 255]
+```
 
 ## OpenGolfSim API details
 
@@ -80,15 +113,12 @@ Receives `player` and `shot result` events displayed in the UI.
 
 ## Troubleshooting
 
-- **Camera won't start**: Close other apps using the webcam. Try a different `device_id` (1, 2, etc.) in `config.yaml`.
-- **Pen not detected**: Use a brightly colored pen tip. Click on it to calibrate. Enable **Show HSV mask** to verify red appears on the pen.
+- **Tracker won't lock**: Make sure you dragged a box tightly around the pen tip. Try CSRT for best accuracy.
+- **Pen lost during swing**: The HSV fallback will re-acquire it. Calibrate the HSV color first by clicking on the pen tip.
+- **Jittery tracking**: Raise **Kalman meas noise** or **Smooth (frames)**. Lower **Lock window**.
+- **Camera won't start**: Close other apps using the webcam. Try a different `device_id` in `config.yaml`.
 - **Can't connect to OpenGolfSim**: Confirm OpenGolfSim Desktop is running with the Developer API enabled on port 3111. Check your firewall.
-- **Swings not detected**: Swing slower/faster — the detector looks for speed changes. Lower `swing_detection.start_speed_threshold` in `config.yaml` if needed.
-- **No shot result**: Make sure **Auto-send shots** is checked and OGS shows "connected".
 
 ## License
 
 MIT
-
-## Notes
-Tested on Windows 11 26H2, was not tested on Linux.
