@@ -23,7 +23,7 @@ from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject
 from PyQt6.QtGui import QImage, QPixmap, QColor, QPainter, QPen, QBrush
 
 from ogs_client import OpenGolfSimClient
-from pen_tracker import PenTracker
+from pen_tracker import PenTracker, KalmanFilter2D
 from swing_detector import SwingDetector
 from physics_mapper import PhysicsMapper
 
@@ -354,6 +354,26 @@ class SwingTrackerApp(QMainWindow):
         self.spn_jump.valueChanged.connect(lambda v: self._set_tracker("jump_reject_px", v))
         dgl.addWidget(self.spn_jump, 2, 3)
 
+        dgl.addWidget(QLabel("Kalman proc noise:"), 3, 0)
+        self.spn_kalman_q = QDoubleSpinBox()
+        self.spn_kalman_q.setRange(0.1, 20.0)
+        self.spn_kalman_q.setValue(self.tracker.kalman_process_noise)
+        self.spn_kalman_q.setDecimals(1)
+        self.spn_kalman_q.valueChanged.connect(lambda v: self._set_tracker("kalman_process_noise", v))
+        dgl.addWidget(self.spn_kalman_q, 3, 1)
+
+        dgl.addWidget(QLabel("Kalman meas noise:"), 3, 2)
+        self.spn_kalman_r = QDoubleSpinBox()
+        self.spn_kalman_r.setRange(1.0, 50.0)
+        self.spn_kalman_r.setValue(self.tracker.kalman_measurement_noise)
+        self.spn_kalman_r.setDecimals(0)
+        self.spn_kalman_r.valueChanged.connect(lambda v: self._set_tracker("kalman_measurement_noise", v))
+        dgl.addWidget(self.spn_kalman_r, 3, 3)
+
+        self.btn_reset_tracker = QPushButton("Reset Tracker")
+        self.btn_reset_tracker.clicked.connect(self._reset_tracker)
+        dgl.addWidget(self.btn_reset_tracker, 4, 0, 1, 4)
+
         left.addWidget(det_grp)
 
         # Controls
@@ -485,6 +505,28 @@ class SwingTrackerApp(QMainWindow):
         setattr(self.tracker, attr, value)
         self.config.setdefault("pen_tracking", {})[attr] = value
         self._save_config()
+        # Recreate Kalman filter if its params changed
+        if attr in ("kalman_process_noise", "kalman_measurement_noise"):
+            self.tracker._kalman = KalmanFilter2D(
+                dt=1.0 / self.tracker.fps,
+                process_noise=self.tracker.kalman_process_noise,
+                measurement_noise=self.tracker.kalman_measurement_noise,
+            )
+
+    def _reset_tracker(self):
+        """Reset Kalman filter and tracking state."""
+        self.tracker._kalman = KalmanFilter2D(
+            dt=1.0 / self.tracker.fps,
+            process_noise=self.tracker.kalman_process_noise,
+            measurement_noise=self.tracker.kalman_measurement_noise,
+        )
+        self.tracker._median.reset()
+        self.tracker._ema_x = None
+        self.tracker._ema_y = None
+        self.tracker._stable_count = 0
+        self.tracker._last_good_pos = None
+        self.tracker._locked = False
+        self.status.showMessage("Tracker reset - click pen tip to re-lock")
 
     # ------------------------------------------------------------------ #
     # OGS connection

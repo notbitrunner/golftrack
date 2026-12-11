@@ -10,22 +10,24 @@ camera:
 pen_tracking:
   method: color
   color_hsv_lower:
-  - 0
-  - 0
-  - 64
+  - 136
+  - 89
+  - 159
   color_hsv_upper:
-  - 40
-  - 99
-  - 224
+  - 179
+  - 249
+  - 255
   min_contour_area: 50
   max_contour_area: 8000
   smooth_frames: 5
-  stability_frames: 3
+  stability_frames: 1
   min_aspect_ratio: 0.2
   max_aspect_ratio: 5.0
   min_solidity: 0.3
-  lock_window_px: 120
+  lock_window_px: 108.0
   jump_reject_px: 60
+  kalman_process_noise: 2.0
+  kalman_measurement_noise: 8.0
   use_hand_landmark: 8
 swing_detection:
   min_swing_frames: 6
